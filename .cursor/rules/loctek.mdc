@@ -5,6 +5,8 @@ alwaysApply: true
 
 # Loctek Spec
 
+Read the root [AGENTS.md](../../AGENTS.md) before starting work and follow its core development rules. Keep those rules in AGENTS.md rather than duplicating them here.
+
 This project uses `.changes` records to preserve intent across issue planning, work, test, commit, and merge.
 
 - Read active records under `.changes/issues`, `.changes/work-reports`, `.changes/intents`, `.changes/test-reports`, `.changes/merge-reports`, `.changes/pr`, and `.changes/session-notes`.

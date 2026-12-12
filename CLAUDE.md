@@ -1,5 +1,7 @@
 # Claude Project Instructions
 
+开始任务前先阅读根目录 [AGENTS.md](AGENTS.md)，按其中的核心开发规范工作；本文件保留 Claude 的 Loctek 入口规则，不另行复制核心规范。
+
 本项目使用 Loctek Spec。保持工作流轻量，但必须保留意图，确保 AI 辅助的合并不会丢失行为。
 
 ## 1. Loctek Spec 工作流

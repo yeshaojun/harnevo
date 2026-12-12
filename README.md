@@ -44,6 +44,7 @@ Harnevo 的名字取自 **Harness + Evolution**。这个项目从一个清晰、
 - [路线图](docs/ROADMAP.md)
 - [实验记录模板](experiments/README.md)
 - [贡献指南](CONTRIBUTING.md)
+- [AI 协作与核心开发规范](AGENTS.md)
 
 ## 参与
 
