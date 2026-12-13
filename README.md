@@ -37,11 +37,14 @@ Harnevo 的名字取自 **Harness + Evolution**。这个项目从一个清晰、
 
 详细范围与验收方向见 [路线图](docs/ROADMAP.md)。
 
-## 文档
+## 文档与知识产物
 
 - [项目定位](docs/PROJECT.md)
+- [底层原则与防失控约束](docs/PRINCIPLES.md)
 - [架构草案](docs/ARCHITECTURE.md)
 - [路线图](docs/ROADMAP.md)
+- [知识沉淀与学习笔记](docs/notes/README.md)
+- [工程化交互演讲稿（HTML PPT）](slides/README.md)
 - [实验记录模板](experiments/README.md)
 - [贡献指南](CONTRIBUTING.md)
 - [AI 协作与核心开发规范](AGENTS.md)
