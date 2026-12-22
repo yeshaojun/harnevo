@@ -35,3 +35,4 @@
 | Slide 09 | Context Compaction & 记忆 | `THEORY` | 阶段 3–4 压缩实验出基线报告后补充真实成本曲线 |
 | Slide 10–11 | 自愈 / 防死循环 / 审批拦截 | `THEORY` | 阶段 2 稳定性与安全中间件落地后补充实测回放 |
 | Slide 13 | Trace 树 & Fail-to-Pass | `THEORY` | 阶段 3 固定任务集与评测脚本跑通后替换示例指标 |
+| Slide 03 / 05 / 13（待同步） | TS + Cordis 可组合底座 & 三层轨迹账本（[ADR-003](../.changes/adr/ADR-003-ts-cordis-trajectory-and-hitl-gate.md)） | `THEORY` | 阶段 1 最小闭环与三层 JSONL 轨迹落地后，在演讲稿中补充 Harnevo 实装架构与回放演示 |

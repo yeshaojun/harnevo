@@ -14,7 +14,17 @@ Harnevo 的名字取自 **Harness + Evolution**。这个项目从一个清晰、
 
 ## 当前状态
 
-**项目初始化 / 尚未实现运行时。** 当前仓库只有项目说明与设计草案，没有可安装的 CLI、模型集成或可运行的 Agent。语言、运行环境和首个模型接入方案将在最小实现开始前确定。
+**阶段 0 脚手架就绪 / 尚未实现 Agent 执行循环。** 已基于 **TypeScript + Cordis + Vitest** 落地最小模块骨架与可运行的双模式 CLI 壳子（Slice 0，验证 Cordis 服务依赖门控与可逆副作用回收）；核心 Main Loop、工具执行、模型适配与轨迹落盘将在阶段 1 逐步实现。
+
+快速运行（Node >= 22 + pnpm）：
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm dev -- run "ping"
+pnpm dev
+```
 
 已接入 Loctek 协作记录与校验工具，使用方式见 [贡献指南](CONTRIBUTING.md) 和 [.changes/README.md](.changes/README.md)。这些工具使用 Node.js，与 Harness 技术栈选型独立。
 

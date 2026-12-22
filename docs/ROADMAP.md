@@ -8,7 +8,8 @@
 - [x] 创建本地仓库、项目说明和架构草案。
 - [x] 接入 Loctek 协作记录、PR 模板与校验工具。
 - [x] 整理 AI 长期开发规范与项目记忆分工，见 [AGENTS.md](../AGENTS.md)。
-- [ ] 确定首个端到端任务、技术栈与首个模型接口。
+- [x] 确定编程语言与可组合底座（TypeScript + Cordis）及人机把控闸门，见 [ADR-003](../.changes/adr/ADR-003-ts-cordis-trajectory-and-hitl-gate.md)。
+- [x] 确定首个端到端任务（只读仓库问答助手）、工具链（`pnpm + tsx + vitest`）、首个模型路线（`FakeModel` → OpenAI 兼容协议）与轨迹落盘/可视化页面方向。
 
 验收：能够说明第一个版本为谁解决什么任务，以及如何判断成功。
 

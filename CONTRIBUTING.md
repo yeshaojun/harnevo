@@ -16,7 +16,14 @@ Harnevo 处于起步阶段，欢迎以讨论、文档、实现和实验记录参
 
 ## 当前开发状态
 
-Harness 尚未选择技术栈，当前没有 Harness 安装、运行或测试命令。引入首批运行时代码时，应同步补充这些说明。
+已确定采用 TypeScript + Cordis 技术栈并落地 Slice 0 工程脚手架与双模式 CLI 壳子（尚未实现核心 Main Loop、工具与模型适配）。常用本地验证命令（Node >= 22 + pnpm）：
+
+```bash
+pnpm install
+pnpm typecheck
+pnpm test
+pnpm dev -- run "ping"
+```
 
 ## Loctek 协作记录
 
