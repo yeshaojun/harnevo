@@ -14,7 +14,7 @@ export type ParsedCliCommand =
 /** 返回极简 CLI 用法说明 */
 export function formatCliUsage(): string {
   return [
-    'Harnevo CLI (Slice 0)',
+    'Harnevo CLI · 只读仓库问答',
     '',
     '用法:',
     '  pnpm dev                      进入交互式 REPL 模式（输入 /exit 或 Ctrl+C 退出）',

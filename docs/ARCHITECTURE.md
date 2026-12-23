@@ -1,6 +1,6 @@
-# 架构蓝图（阶段 0 草案）
+# 架构边界与最小只读实现
 
-> 本文描述 Harnevo 的目标架构边界与约束，已采纳 [ADR-003](../.changes/adr/ADR-003-ts-cordis-trajectory-and-hitl-gate.md) 确立的 **TypeScript + Cordis + 三层轨迹账本** 方向，但**运行时代码尚未实现**，具体包结构与接口细节将在阶段 1 微设计卡中逐项敲定。
+> 已按 [ADR-003](../.changes/adr/ADR-003-ts-cordis-trajectory-and-hitl-gate.md) 实现 TypeScript + Cordis 最小只读 Loop、当前模型适配与脱敏 JSONL。下文的 StateStore、通用 Hooks、Evaluator、压缩及 Fork/Diff 仍属目标架构，不能视为已实现；实际入口与边界见 [实现笔记](notes/04-minimal-loop.md)。
 
 ## 1. 最小闭环
 
@@ -17,6 +17,8 @@
 ```
 
 循环在最终回答、用户取消、达到步数/预算限制或不可恢复错误时结束，并显式记录结束原因（`StopReason`）。
+
+首版按 [ADR-004](../.changes/adr/ADR-004-minimal-loop-and-native-thinking.md) 实现原生思考 + 简单结束，不增加显式规划、阶段路由或 ABC 周期检测。CLI 默认通过 `recipes/read-only` 装配 `context-basic`、`model-openai-chat`、`tools-readonly`、`trace-jsonl` 四个服务；Slice 0 探针留作显式注入的生命周期测试基线。
 
 ## 2. 三层解耦模型（面向可拆分、可重组与自进化）
 

@@ -36,3 +36,8 @@
 | Slide 10–11 | 自愈 / 防死循环 / 审批拦截 | `THEORY` | 阶段 2 稳定性与安全中间件落地后补充实测回放 |
 | Slide 13 | Trace 树 & Fail-to-Pass | `THEORY` | 阶段 3 固定任务集与评测脚本跑通后替换示例指标 |
 | Slide 03 / 05 / 13（待同步） | TS + Cordis 可组合底座 & 三层轨迹账本（[ADR-003](../.changes/adr/ADR-003-ts-cordis-trajectory-and-hitl-gate.md)） | `THEORY` | 阶段 1 最小闭环与三层 JSONL 轨迹落地后，在演讲稿中补充 Harnevo 实装架构与回放演示 |
+| Slide 03 / 05 / 08 / 09 / 13（待同步） | [Loop 规划与研究](../docs/notes/01-loop-plan-and-research.md)：上下文投影、模型协议、终止与验收的区别 | `THEORY` | 简化范围已确认；对应切片实现并验收后更新真实数据流，研究提案不升级为已实现徽章 |
+| Slide 03 / 04 / 10（待同步） | [Loop 规划 §8](../docs/notes/01-loop-plan-and-research.md#8-讨论补充复杂任务推理与周期性无进展待确认)：规划阶段与 A→B→C 周期检测候选 | `THEORY` | 当前已后置，未来仅在独立策略验证后演示有界恢复与误报边界；不把旧笔记中的强制思考/提醒效果当作事实 |
+| Slide 03 / 04 / 05 / 13（待同步） | [当前简化范围与 Loop 契约](../docs/notes/02-loop-contracts.md) | `THEORY`（HTML 示例待换） | 1B 已通过，原 31 条红灯已转绿；应由 04 笔记更新真实消息流，不把显式规划/ABC 检测标成已实现 |
+| Slide 04 / 05（待同步） | [自定义网关思考验证](../docs/notes/03-model-thinking-gateway-check.md) | `THEORY`（HTML 示例待换） | 可补充“HTTP 200 不等于思考开关有效”和 high/none 差异；独立 API 证据与后续 Loop 验收分别引用 |
+| Slide 03 / 04 / 05 / 13（当前已具备同步证据） | [最小只读 Loop](../docs/notes/04-minimal-loop.md) | `THEORY`（本轮仅登记，未改 HTML） | 可更新为真实 2 次模型/1 次工具/1828 Token、54 条测试、受限文件与 JSONL；每个机制单独升级，不将全套理论动画整体标为已验证 |

@@ -53,4 +53,9 @@
 | 编号 | 文档 | 状态 | 覆盖内容 | 关联演讲稿 |
 | --- | --- | --- | --- | --- |
 | 00 | [Harness 工程基准笔记](00-harness-foundations.md) | `[理论参考]` | 12 大核心主题：架构范式、Main Loop、慢思考、Provider/Registry、极简工具与容错、并发策略、提示词编译与会话、阶梯压缩与记忆、自愈、防死循环、防御纵深、Subagent 与科学评估 | [harness-engineering.html](../../slides/harness-engineering.html) |
+| 01 | [Loop 规划、工程参考与近期研究](01-loop-plan-and-research.md) | `[理论参考]`（简化范围已确认） | 微设计卡 #002、上下文组装、模型协议兼容、结束判断、切片验收与 2026 年研究候选 | Slide 03 / 05 / 08 / 09 / 13 待同步 |
+| 02 | [最小 Loop 契约与实现对照](02-loop-contracts.md) | `[已实现]`（Code Gate 已通过） | 原生思考、简单结束、领域类型与端口、契约由红转绿 | Slide 03 / 04 / 05 / 13 待同步 |
+| 03 | [自定义网关的原生思考兼容验证](03-model-thinking-gateway-check.md) | `[已验证]`（仅独立 API 冒烟） | 连通性、reasoning_effort 开关差异、推理用量与集成边界 | Slide 04 / 05 待同步 |
+| 04 | [最小只读 Loop](04-minimal-loop.md) | `[已验证]`（54 条测试 + 单场景真实闭环） | 线性执行、Cordis 装配、思考续接、只读权限、JSONL 与恢复边界 | Slide 03 / 04 / 05 / 13 待同步 |
+| 05 | [本地聊天与轨迹工作台](05-web-workbench-design.md) | `[理论参考]`（待设计确认） | Web 优先入口、会话边界、阶段进度、安全事件与轨迹交互设计 | 无实现事实变更，确认实施后登记 |
 | 归档 | [原始导入笔记（2026-07-12）](archive/2026-07-12-harness-raw-note.md) | `[原始归档]` | 来自《得到大脑》的初始完整笔记原文（注：文中外部 OSS 签名图片链接 `Expires=1789033211` 约于 2026-09-10 过期） | — |

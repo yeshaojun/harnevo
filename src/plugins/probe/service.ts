@@ -3,7 +3,7 @@
  *
  * 职责：在尚未引入真实模型与工具的阶段 0，验证 Cordis v4 的 Service 注册、
  * 响应式依赖门控（inject）与可撤销副作用（this.ctx.effect）机制是否按预期闭环工作。
- * 边界：仅用于脚手架冒烟与生命周期演示，后续 Slice 1 将由真实核心槽位服务接管主能力。
+ * 边界：保留为脚手架冒烟与显式注入的测试基线；默认 CLI 已使用只读 Recipe。
  */
 
 import { Context, Service } from 'cordis'

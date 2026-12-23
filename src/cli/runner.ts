@@ -1,14 +1,14 @@
 /**
  * CLI 执行器（支持单次命令与交互式 REPL）
  *
- * 职责：连接终端 I/O 与 Baseline Recipe，确保每次运行结束后及收到 SIGINT 时
+ * 职责：连接终端 I/O 与只读问答 Recipe，确保每次运行结束后及收到 SIGINT 时
  * 都完整执行 Cordis 级联 `dispose()`，不残留悬挂资源。
- * 边界与依赖方向：仅通过公开出口依赖 `kernel` 与 `recipes/baseline`。
+ * 边界与依赖方向：仅通过公开出口依赖 `kernel` 与 `recipes/read-only`。
  */
 
 import { createInterface } from 'node:readline/promises'
-import type { HarnessRuntime } from '../kernel/index.js'
-import { createBaselineRuntime } from '../recipes/baseline/index.js'
+import type { HarnessRuntime, LoopResult } from '../kernel/index.js'
+import { createReadonlyRuntime } from '../recipes/read-only/index.js'
 import { formatCliUsage, parseCliArgs } from './args.js'
 
 /** 可注入的 CLI 运行环境（用于行为测试隔离终端与进程信号） */
@@ -29,7 +29,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
   const writeErr = deps.writeErr ?? ((line: string) => process.stderr.write(`${line}\n`))
   const createRuntime =
     deps.createRuntime ??
-    ((onLifecycleLog) => createBaselineRuntime({ onLifecycleLog }))
+    (() => createReadonlyRuntime({ onProgress: message => writeOut(`[progress] ${message}`), onTracePath: path => writeOut(`[trace] ${path}`) }))
   const registerSigint =
     deps.registerSigint ??
     ((handler: () => void) => {
@@ -51,9 +51,14 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     return 1
   }
 
-  const runtime = await createRuntime((event) => {
-    writeOut(`[lifecycle] ${event}`)
-  })
+  let runtime: HarnessRuntime
+  try { runtime = await createRuntime(event => writeOut(`[lifecycle] ${event}`)) }
+  catch (error) { writeErr(error instanceof Error ? error.message : '运行时初始化失败。'); return 1 }
+  const showResult = (result: LoopResult) => {
+    writeOut(result.output || '本次运行未生成最终回答。')
+    writeOut(`[meta] stopReason=${result.stopReason} durationMs=${result.durationMs}${result.detail ? ` detail=${result.detail}` : ''}`)
+    if (result.usage) writeOut(`[usage] inputTokens=${result.usage.inputTokens} outputTokens=${result.usage.outputTokens}`)
+  }
 
   if (parsed.mode === 'run') {
     const controller = new AbortController()
@@ -63,8 +68,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
 
     try {
       const result = await runtime.run(parsed.prompt, controller.signal)
-      writeOut(result.output)
-      writeOut(`[meta] stopReason=${result.stopReason} durationMs=${result.durationMs}`)
+      showResult(result)
       return result.stopReason === 'completed' ? 0 : 1
     } finally {
       detachSigint()
@@ -94,7 +98,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
   rl.on('SIGINT', handleInterrupt)
   const detachSigint = registerSigint(handleInterrupt)
 
-  writeOut('Harnevo REPL (Slice 0) 已启动。输入文本运行，输入 /help 查看命令，输入 /exit 或按 Ctrl+C 退出。')
+  writeOut('Harnevo 只读问答已启动。输入问题运行，输入 /help 查看命令，输入 /exit 或按 Ctrl+C 退出。')
 
   const showPrompt = () => {
     if (isTty) {
@@ -121,14 +125,13 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
         break
       }
       if (trimmed === '/help') {
-        writeOut('可用交互命令：/help（帮助）、/exit 或 /quit（退出），或直接输入任意文本触发探针。')
+        writeOut('可用交互命令：/help（帮助）、/exit 或 /quit（退出），或输入仓库问题。每次问题独立运行。')
         showPrompt()
         continue
       }
 
       const result = await runtime.run(trimmed, activeController.signal)
-      writeOut(result.output)
-      writeOut(`[meta] stopReason=${result.stopReason} durationMs=${result.durationMs}`)
+      showResult(result)
       showPrompt()
     }
     return 0

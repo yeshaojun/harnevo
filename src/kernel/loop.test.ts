@@ -1,0 +1,461 @@
+/**
+ * 最小 Loop 行为契约（Slice 1B）。
+ *
+ * 职责：用可控端口表达用户确认的原生思考、简单结束和运行底线。
+ * 边界：不访问真实模型/文件，不测试内部函数拆分；不含规划路由或周期检测。
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  runLoop,
+  type LoopOptions,
+  type LoopPorts,
+  type LoopTraceRecord,
+  type Message,
+  type ModelRequest,
+  type ModelResponse,
+  type ThinkingMode,
+  type ToolCall,
+  type ToolResult,
+} from './index.js'
+
+const options: LoopOptions = {
+  systemPrompt: '只根据已取得的仓库证据回答。',
+  budget: {
+    maxSteps: 8,
+    maxDurationMs: 120_000,
+    modelTimeoutMs: 60_000,
+    toolTimeoutMs: 5_000,
+    maxOutputTokens: 1_024,
+    maxTotalTokens: 20_000,
+    maxToolOutputBytes: 16_384,
+  },
+}
+
+function answer(content = '当前只有工程脚手架。'): ModelResponse {
+  return {
+    message: { role: 'assistant', content, toolCalls: [] },
+    finishReason: 'stop',
+    usage: { inputTokens: 40, outputTokens: 10 },
+  }
+}
+
+function call(id = 'read-1', path = 'README.md'): ToolCall {
+  return { id, name: 'read_file', arguments: { path } }
+}
+
+function toolRequest(calls: readonly ToolCall[] = [call()]): ModelResponse {
+  return {
+    message: { role: 'assistant', content: '先读取仓库说明。', toolCalls: calls },
+    finishReason: 'tool_calls',
+    usage: { inputTokens: 30, outputTokens: 10 },
+  }
+}
+
+/** 内存测试替身；仅按脚本回应，不实现循环、参数校验或结束策略。 */
+function harness(
+  responses: readonly ModelResponse[] = [answer()],
+  thinkingModes: readonly ThinkingMode[] = ['enabled', 'disabled'],
+) {
+  const queue = [...responses]
+  const requests: ModelRequest[] = []
+  const records: LoopTraceRecord[] = []
+  const order: string[] = []
+  const invoke = vi.fn(async (_signal: AbortSignal): Promise<ModelResponse> => {
+    order.push('invoke')
+    const response = queue.shift()
+    if (!response) throw new Error('Scripted responses exhausted')
+    return response
+  })
+  const prepare = vi.fn(async (request: ModelRequest, _signal: AbortSignal) => {
+    const snapshot = structuredClone(request)
+    requests.push(snapshot)
+    return { snapshot: { model: 'scripted', ...snapshot }, invoke }
+  })
+  const assemble = vi.fn(async (
+    input: { systemPrompt: string; messages: readonly Message[] },
+    _signal: AbortSignal,
+  ): Promise<readonly Message[]> => [
+    { role: 'system', content: input.systemPrompt },
+    ...structuredClone(input.messages),
+  ])
+  const execute = vi.fn(async (
+    toolCall: ToolCall,
+    _signal: AbortSignal,
+    _maxOutputBytes: number,
+  ): Promise<ToolResult> => ({
+    callId: toolCall.id,
+    status: 'success',
+    output: 'README: 阶段 0 脚手架就绪。',
+  }))
+  const append = vi.fn(async (record: LoopTraceRecord) => {
+    records.push(structuredClone(record))
+    order.push(record.type)
+  })
+  const ports: LoopPorts = {
+    context: { assemble },
+    model: { modelId: 'scripted', thinkingModes, prepare },
+    tools: {
+      definitions: [{
+        name: 'read_file',
+        description: '读取工作区内文件。',
+        inputSchema: {
+          type: 'object',
+          properties: { path: { type: 'string' } },
+          required: ['path'],
+        },
+      }],
+      execute,
+    },
+    trace: { append },
+  }
+  return { ports, requests, records, order, prepare, invoke, assemble, execute, append }
+}
+
+afterEach(() => vi.useRealTimers())
+
+describe('kernel/loop · minimal contracts', () => {
+  it('assembles context and completes a direct answer with one model request', async () => {
+    const h = harness()
+    const result = await runLoop('当前实现到哪一步？', h.ports, options)
+
+    expect(result).toMatchObject({ stopReason: 'completed', output: answer().message.content })
+    expect(h.requests).toHaveLength(1)
+    expect(h.requests[0]?.messages).toEqual([
+      { role: 'system', content: options.systemPrompt },
+      { role: 'user', content: '当前实现到哪一步？' },
+    ])
+    expect(h.execute).not.toHaveBeenCalled()
+  })
+
+  it.each(['enabled', 'disabled'] as const)('passes native thinking=%s without an extra planning call', async (thinking) => {
+    const h = harness()
+    const result = await runLoop('说明当前状态', h.ports, { ...options, thinking })
+
+    expect(result.stopReason).toBe('completed')
+    expect(h.requests).toHaveLength(1)
+    expect(h.requests[0]?.thinking).toBe(thinking)
+  })
+
+  it('keeps unspecified thinking at the model default', async () => {
+    const h = harness()
+    await runLoop('说明当前状态', h.ports, options)
+    expect(h.requests[0]?.thinking).toBeUndefined()
+  })
+
+  it('rejects unsupported explicit thinking before a model request', async () => {
+    const h = harness([answer()], [])
+    const result = await runLoop('说明当前状态', h.ports, { ...options, thinking: 'enabled' })
+
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'unsupported_thinking' })
+    expect(h.prepare).not.toHaveBeenCalled()
+    expect(h.invoke).not.toHaveBeenCalled()
+  })
+
+  it('returns tool results in order and preserves opaque model state for the next request', async () => {
+    const initial = toolRequest([call('read-1'), call('read-2', 'package.json')])
+    const continuation = { provider: 'scripted', data: { signature: 'opaque-test-state' } }
+    const first = { ...initial, message: { ...initial.message, continuation } }
+    const h = harness([first, answer()])
+    const result = await runLoop('阅读仓库说明', h.ports, { ...options, thinking: 'enabled' })
+
+    expect(result.stopReason).toBe('completed')
+    expect(h.requests).toHaveLength(2)
+    expect(h.requests.every((request) => request.thinking === 'enabled')).toBe(true)
+    const messages = h.requests[1]?.messages ?? []
+    expect(messages[2]).toEqual(first.message)
+    expect(messages.slice(3)).toEqual([
+      { role: 'tool', result: { callId: 'read-1', status: 'success', output: 'README: 阶段 0 脚手架就绪。' } },
+      { role: 'tool', result: { callId: 'read-2', status: 'success', output: 'README: 阶段 0 脚手架就绪。' } },
+    ])
+    expect(h.execute.mock.calls.map(([toolCall]) => toolCall.id)).toEqual(['read-1', 'read-2'])
+    expect(h.execute.mock.calls.every(([, , limit]) => limit === options.budget.maxToolOutputBytes)).toBe(true)
+  })
+
+  it('returns a thrown tool error under the original call id and allows model correction', async () => {
+    const h = harness([toolRequest(), answer('文件读取失败，当前证据不足。')])
+    h.execute.mockRejectedValueOnce(new Error('file_not_found'))
+    const result = await runLoop('读取 README', h.ports, options)
+
+    expect(result.stopReason).toBe('completed')
+    expect(h.requests[1]?.messages).toContainEqual({
+      role: 'tool',
+      result: { callId: 'read-1', status: 'error', output: expect.stringContaining('file_not_found') },
+    })
+  })
+
+  it('rejects duplicate call ids before executing their batch', async () => {
+    const h = harness([toolRequest([call(), call()])])
+    const result = await runLoop('读取 README', h.ports, options)
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'invalid_tool_calls' })
+    expect(h.execute).not.toHaveBeenCalled()
+  })
+
+  it('rejects a mismatched tool result instead of sending broken history', async () => {
+    const h = harness([toolRequest(), answer()])
+    h.execute.mockResolvedValueOnce({ callId: 'unrelated', status: 'success', output: 'data' })
+    const result = await runLoop('读取 README', h.ports, options)
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'tool_result_mismatch' })
+    expect(h.requests).toHaveLength(1)
+  })
+
+  it.each([
+    ['length', 'model_truncated'],
+    ['refusal', 'model_refused'],
+    ['unknown', 'invalid_model_response'],
+  ] as const)('does not complete or execute tools on finishReason=%s', async (finishReason, detail) => {
+    const h = harness([{ ...toolRequest(), finishReason }])
+    const result = await runLoop('读取 README', h.ports, options)
+    expect(result).toMatchObject({ stopReason: 'error', detail })
+    expect(h.execute).not.toHaveBeenCalled()
+  })
+
+  it('does not treat reasoning summary without final text as a completed answer', async () => {
+    const h = harness([{ ...answer('   '), reasoningSummary: '需要先查看仓库。' }])
+    const result = await runLoop('说明当前状态', h.ports, options)
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'invalid_model_response' })
+    expect(h.requests).toHaveLength(1)
+  })
+
+  it('returns a model failure without automatic retry', async () => {
+    const h = harness()
+    h.invoke.mockRejectedValue(new Error('provider unavailable'))
+    const result = await runLoop('说明当前状态', h.ports, options)
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'model_failed' })
+    expect(result.usage).toBeUndefined()
+    expect(h.invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('allows a final answer on the last permitted model attempt', async () => {
+    const h = harness()
+    const result = await runLoop('说明当前状态', h.ports, {
+      ...options, budget: { ...options.budget, maxSteps: 1 },
+    })
+    expect(result.stopReason).toBe('completed')
+    expect(h.requests).toHaveLength(1)
+  })
+
+  it('bounds repeated tool cycles by steps without a detector or recovery request', async () => {
+    const batch = (round: number) => toolRequest([
+      call(`a-${round}`, 'A.md'), call(`b-${round}`, 'B.md'), call(`c-${round}`, 'C.md'),
+    ])
+    const h = harness([batch(1), batch(2), batch(3)])
+    const result = await runLoop('执行复杂任务', h.ports, {
+      ...options, budget: { ...options.budget, maxSteps: 3 },
+    })
+
+    expect(result.stopReason).toBe('max_steps')
+    expect(h.requests).toHaveLength(3)
+    expect(h.execute).toHaveBeenCalledTimes(6)
+    expect(h.records.filter((record) => record.type === 'tool_result').map((record) => record.result.status))
+      .toEqual(['success', 'success', 'success', 'success', 'success', 'success', 'not_executed', 'not_executed', 'not_executed'])
+  })
+
+  it('stops on measured total usage exceeding the budget, retaining partial output', async () => {
+    const h = harness([answer('部分结果')])
+    const result = await runLoop('说明当前状态', h.ports, {
+      ...options, budget: { ...options.budget, maxTotalTokens: 49, maxOutputTokens: 10 },
+    })
+    expect(result).toMatchObject({ stopReason: 'budget_exceeded', output: '部分结果' })
+    expect(h.invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps missing usage unknown on a final answer', async () => {
+    const response = answer()
+    const h = harness([{ message: response.message, finishReason: response.finishReason }])
+    const result = await runLoop('说明当前状态', h.ports, options)
+    expect(result.stopReason).toBe('completed')
+    expect(result.usage).toBeUndefined()
+  })
+
+  it('does not continue tools or model calls when usage is missing before another step', async () => {
+    const response = toolRequest()
+    const h = harness([{ message: response.message, finishReason: response.finishReason }, answer()])
+    const result = await runLoop('读取 README', h.ports, options)
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'usage_unavailable' })
+    expect(h.invoke).toHaveBeenCalledTimes(1)
+    expect(h.execute).not.toHaveBeenCalled()
+  })
+
+  it('does not start work for an already cancelled run', async () => {
+    const h = harness()
+    const controller = new AbortController()
+    controller.abort()
+    const result = await runLoop('说明当前状态', h.ports, { ...options, signal: controller.signal })
+    expect(result.stopReason).toBe('cancelled')
+    expect(h.assemble).not.toHaveBeenCalled()
+    expect(h.prepare).not.toHaveBeenCalled()
+  })
+
+  it('propagates cancellation to an in-flight model request', async () => {
+    const h = harness()
+    const controller = new AbortController()
+    let modelSignal: AbortSignal | undefined
+    h.invoke.mockImplementationOnce(async (signal) => {
+      modelSignal = signal
+      controller.abort()
+      throw new Error('request aborted')
+    })
+    const result = await runLoop('说明当前状态', h.ports, { ...options, signal: controller.signal })
+    expect(result.stopReason).toBe('cancelled')
+    expect(modelSignal?.aborted).toBe(true)
+    expect(h.execute).not.toHaveBeenCalled()
+  })
+
+  it('propagates cancellation to a tool and stops the remaining batch', async () => {
+    const h = harness([toolRequest([call('read-1'), call('read-2')]), answer()])
+    const controller = new AbortController()
+    let toolSignal: AbortSignal | undefined
+    h.execute.mockImplementationOnce(async (_call, signal) => {
+      toolSignal = signal
+      controller.abort()
+      throw new Error('tool interrupted')
+    })
+    const result = await runLoop('读取 README', h.ports, { ...options, signal: controller.signal })
+
+    expect(result.stopReason).toBe('cancelled')
+    expect(toolSignal?.aborted).toBe(true)
+    expect(h.execute).toHaveBeenCalledTimes(1)
+    expect(h.invoke).toHaveBeenCalledTimes(1)
+    expect(h.records).toContainEqual(expect.objectContaining({
+      type: 'tool_result',
+      result: { callId: 'read-2', status: 'not_executed', output: expect.any(String) },
+    }))
+  })
+
+  it('bounds unresponsive context assembly by the total deadline', async () => {
+    vi.useFakeTimers()
+    const h = harness()
+    h.assemble.mockImplementationOnce(() => new Promise<readonly Message[]>(() => {}))
+    const pending = runLoop('说明当前状态', h.ports, {
+      ...options, budget: { ...options.budget, maxDurationMs: 10 },
+    }).then((value) => ({ value }), (error: unknown) => ({ error }))
+    await vi.advanceTimersByTimeAsync(11)
+    expect(await pending).toMatchObject({ value: { stopReason: 'timeout' } })
+    expect(h.prepare).not.toHaveBeenCalled()
+  })
+
+  it.each(['maxDurationMs', 'modelTimeoutMs'] as const)('stops waiting and aborts on %s', async (limit) => {
+    vi.useFakeTimers()
+    const h = harness()
+    let modelSignal: AbortSignal | undefined
+    h.invoke.mockImplementationOnce((signal) => {
+      modelSignal = signal
+      return new Promise<ModelResponse>(() => {})
+    })
+    // Why: 立即收集两种结局，避免入口尚未实现时在推进虚拟时钟期间产生未处理拒绝。
+    const pending = runLoop('说明当前状态', h.ports, {
+      ...options, budget: { ...options.budget, [limit]: 10 },
+    }).then((value) => ({ value }), (error: unknown) => ({ error }))
+    await vi.advanceTimersByTimeAsync(11)
+    expect(await pending).toMatchObject({ value: { stopReason: 'timeout' } })
+    expect(modelSignal?.aborted).toBe(true)
+  })
+
+  it('retains unknown tool outcome when timeout only stops waiting', async () => {
+    vi.useFakeTimers()
+    const h = harness([toolRequest(), answer('读取超时，无法确认。')])
+    let toolSignal: AbortSignal | undefined
+    h.execute.mockImplementationOnce((_call, signal) => {
+      toolSignal = signal
+      return new Promise<ToolResult>(() => {})
+    })
+    const pending = runLoop('读取 README', h.ports, {
+      ...options, budget: { ...options.budget, toolTimeoutMs: 10 },
+    }).then((value) => ({ value }), (error: unknown) => ({ error }))
+    await vi.advanceTimersByTimeAsync(11)
+
+    expect(await pending).toMatchObject({ value: { stopReason: 'completed' } })
+    expect(toolSignal?.aborted).toBe(true)
+    expect(h.requests[1]?.messages).toContainEqual({
+      role: 'tool', result: { callId: 'read-1', status: 'unknown', output: expect.stringContaining('tool_timeout') },
+    })
+  })
+
+  it('stops on request snapshot recording failure before invoking the model', async () => {
+    const h = harness()
+    h.append.mockImplementation(async (record) => {
+      if (record.type === 'model_request') throw new Error('disk full')
+    })
+    const result = await runLoop('说明当前状态', h.ports, options)
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'trace_failed' })
+    expect(h.invoke).not.toHaveBeenCalled()
+  })
+
+  it('retains measured usage if recording the response fails', async () => {
+    const h = harness()
+    h.append.mockImplementation(async record => {
+      if (record.type === 'model_response') throw new Error('disk full')
+    })
+    const result = await runLoop('hello', h.ports, options)
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'trace_failed', usage: { inputTokens: 40, outputTokens: 10 } })
+    expect(h.invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('records each prepared payload before invocation and closes the round with stable ids', async () => {
+    const h = harness()
+    await runLoop('说明当前状态', h.ports, { ...options, thinking: 'enabled' })
+    const request = h.records.find((record) => record.type === 'model_request')
+    const response = h.records.find((record) => record.type === 'model_response')
+
+    expect(request?.snapshot).toMatchObject({ model: 'scripted', thinking: 'enabled' })
+    expect(request?.requestId).toBeTruthy()
+    expect(response?.requestId).toBe(request?.requestId)
+    expect(h.order.indexOf('model_request')).toBeLessThan(h.order.indexOf('invoke'))
+    expect(h.records.at(-1)).toMatchObject({ type: 'round_finished', stopReason: 'completed' })
+    expect(new Set(h.records.map((record) => record.roundId)).size).toBe(1)
+    expect(h.records.every((record) => record.formatVersion === 1)).toBe(true)
+    expect(h.records.map((record) => record.seq)).toEqual(h.records.map((_, index) => index + 1))
+  })
+
+  it.each([0, -1, Number.POSITIVE_INFINITY])('rejects invalid step budget=%s before work', async (maxSteps) => {
+    const h = harness()
+    const result = await runLoop('说明当前状态', h.ports, {
+      ...options, budget: { ...options.budget, maxSteps },
+    })
+    expect(result).toMatchObject({ stopReason: 'error', detail: 'invalid_budget' })
+    expect(h.prepare).not.toHaveBeenCalled()
+    expect(h.execute).not.toHaveBeenCalled()
+  })
+
+  it('rejects a missing required budget even when called outside TypeScript', async () => {
+    const h = harness()
+    const budget = { ...options.budget }
+    delete (budget as Partial<typeof budget>).maxSteps
+    expect(await runLoop('hello', h.ports, { ...options, budget })).toMatchObject({ stopReason: 'error', detail: 'invalid_budget' })
+    expect(h.prepare).not.toHaveBeenCalled()
+  })
+
+  it('rejects a context policy dropping tool results before sending the next request', async () => {
+    const h = harness([toolRequest(), answer()])
+    h.assemble.mockImplementation(async input => [
+      { role: 'system', content: input.systemPrompt },
+      ...input.messages.filter(message => message.role !== 'tool'),
+    ])
+    expect(await runLoop('read', h.ports, options)).toMatchObject({ stopReason: 'error', detail: 'invalid_context' })
+    expect(h.invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('enforces output bytes even if a tool port fails to limit multibyte text', async () => {
+    const h = harness([toolRequest(), answer()])
+    h.execute.mockResolvedValueOnce({ callId: 'read-1', status: 'success', output: '中文'.repeat(50) })
+    expect((await runLoop('read', h.ports, { ...options, budget: { ...options.budget, maxToolOutputBytes: 24 } })).stopReason).toBe('completed')
+    const observation = h.requests[1]?.messages.find(message => message.role === 'tool')
+    expect(observation?.role).toBe('tool')
+    if (observation?.role === 'tool') {
+      expect(Buffer.byteLength(observation.result.output)).toBeLessThanOrEqual(24)
+      expect(observation.result.output).not.toContain('\uFFFD')
+    }
+  })
+
+  it('includes waiting for the request record in the per-model deadline', async () => {
+    vi.useFakeTimers()
+    const h = harness()
+    h.append.mockImplementation(record => record.type === 'model_request' ? new Promise<void>(() => {}) : Promise.resolve())
+    const pending = runLoop('hello', h.ports, { ...options, budget: { ...options.budget, modelTimeoutMs: 10 } })
+      .then(value => ({ value }), (error: unknown) => ({ error }))
+    await vi.advanceTimersByTimeAsync(11)
+    expect(await pending).toMatchObject({ value: { stopReason: 'timeout', detail: 'model_timeout' } })
+    expect(h.invoke).not.toHaveBeenCalled()
+  })
+})

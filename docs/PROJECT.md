@@ -8,7 +8,7 @@
 - 英文描述：An experimental agent harness, built from scratch.
 - 中文描述：从零构建、持续演进的实验性 Agent Harness。
 - 创建日期：2026-12-12
-- 阶段：项目初始化
+- 阶段：最小只读闭环已实现并完成单场景真实模型验证
 - 许可证：MIT
 - 文档语言：中文为主，保留必要的英文技术术语
 
@@ -40,10 +40,10 @@
 已确定（见 [ADR-003](../.changes/adr/ADR-003-ts-cordis-trajectory-and-hitl-gate.md) 与阶段 0 微设计卡 #001）：
 - 编程语言与插件组合底座：TypeScript + Cordis（单包内按模块目录物理拆分，极薄不可拔插内核 + 可撤销槽位插件）。
 - 工具链与运行入口：Node >= 22 + `pnpm` + `tsx` + `vitest`；零外部依赖双模式 CLI（单次命令 + 交互式 REPL）。
-- 首个端到端任务与模型路线：只读仓库问答助手（初期 `list_dir` / `read_file`）；Slice 1 先用 `FakeModel` 跑通闭环，Slice 2 接入 OpenAI 兼容协议适配器。
+- 首个端到端任务与模型路线：只读仓库问答助手，当前只有 `read_file`；先以可控端口替身通过契约，再接入当前已验证的 Chat Completions 网关与原生思考。
 - 核心可观测契约：“模型可见 = 已记录”的三层追加轨迹账本（`runs/<timestamp>-<roundId>.jsonl`），初期先落盘并规划独立的可视化轨迹查看页面。
 
-尚待在 Slice 1 / Slice 2 敲定：
-- 核心领域 IR 与三层 JSONL Schema v1 的具体字段细节。
-- 初始只读工具的参数校验、路径越界拦截与输出截断阈值。
+已落实的领域 IR、JSONL v1、权限与限制见 [最小闭环笔记](notes/04-minimal-loop.md)。仍待后续切片设计：
+- 第二种模型协议、流式和更完整的会话上下文管理。
+- 会话持久化与可恢复副作用规则（目前只查看轨迹，不自动恢复）。
 - 轨迹可视化页面的具体交互与回放视图。

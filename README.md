@@ -14,17 +14,22 @@ Harnevo 的名字取自 **Harness + Evolution**。这个项目从一个清晰、
 
 ## 当前状态
 
-**阶段 0 脚手架就绪 / 尚未实现 Agent 执行循环。** 已基于 **TypeScript + Cordis + Vitest** 落地最小模块骨架与可运行的双模式 CLI 壳子（Slice 0，验证 Cordis 服务依赖门控与可逆副作用回收）；核心 Main Loop、工具执行、模型适配与轨迹落盘将在阶段 1 逐步实现。
+**阶段 1 最小闭环已跑通。** 基于 **TypeScript + Cordis + Vitest**，支持上下文组装、当前网关的 Chat Completions 模型与原生思考、工作区只读 `read_file`、明确结束原因、预算/超时/取消，以及脱敏 JSONL 轨迹。已用真实模型验证“输入 → 工具请求 → 文件读取 → 结果回传 → 最终回答”。
 
-快速运行（Node >= 22 + pnpm）：
+当前为非流式、每次输入独立运行；显式规划、路由、循环模式探测、会话恢复和轨迹页面仍未实现。实现与验证边界见 [最小闭环笔记](docs/notes/04-minimal-loop.md)。
+
+快速运行（Node >= 22；使用与当前锁文件兼容的 pnpm 8）：
 
 ```bash
-pnpm install
-pnpm typecheck
-pnpm test
-pnpm dev -- run "ping"
-pnpm dev
+corepack pnpm@8.15.9 install --frozen-lockfile --ignore-scripts
+corepack pnpm@8.15.9 typecheck
+corepack pnpm@8.15.9 test
+# 按贡献指南填写工作区 .env 后运行：
+corepack pnpm@8.15.9 dev -- run "请先读取 README.md，再解释 Harnevo 的名称含义。"
+corepack pnpm@8.15.9 dev
 ```
+
+配置说明见 [贡献指南](CONTRIBUTING.md#本地模型配置)。CLI 会显示进度与 `runs/*.jsonl` 路径。真实运行会消耗模型用量；自动测试注入模型替身，不访问本机密钥或真实服务。
 
 已接入 Loctek 协作记录与校验工具，使用方式见 [贡献指南](CONTRIBUTING.md) 和 [.changes/README.md](.changes/README.md)。这些工具使用 Node.js，与 Harness 技术栈选型独立。
 
@@ -39,9 +44,10 @@ pnpm dev
 
 ## 起步路线
 
-- [ ] 确定首个使用场景、技术栈和模型接口。
-- [ ] 跑通用户输入 → 模型 → 工具 → 模型 → 最终输出。
-- [ ] 增加流式输出、取消、步数限制和错误处理。
+- [x] 确定首个使用场景、技术栈和模型接口。
+- [x] 跑通用户输入 → 模型 → 工具 → 模型 → 最终输出。
+- [x] 支持取消、步数限制和错误处理。
+- [ ] 增加流式输出。
 - [ ] 加入运行记录、会话恢复与小规模评估。
 - [ ] 按实验结果探索上下文压缩、记忆、任务规划及多智能体协作。
 

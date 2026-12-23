@@ -1,84 +1,45 @@
 ## Why
 
-为 Harnevo 确立面向“可拆分、可重组、可自进化”的 **TypeScript + Cordis** 架构蓝图、“模型可见 = 已记录”的三层轨迹铁律以及防 AI 偷跑的**人机把控闸门**，并优先落地可运行的 Slice 0 CLI 工程脚手架，为后续阶段 1 执行循环与实验迭代提供载体。
+CLI 需要从生命周期探针变成能读取仓库并回答问题的最小 Agent。用户已确认原生思考与简单结束，并授权接入当前模型；本检查点同时保存相关文档、网页交互提案与 Loctek 补装记录。
 
 ## What Changed
 
-- **长期规则与架构决策**：更新 `AGENTS.md`（§1 现状、§3 方案 B 单包按模块目录物理拆分与注释规范、§6 三层轨迹契约、新增 §10 人机把控闸门），新增 `ADR-003`、两份会话决策记录与 1 条个人关联记录；同步 `README.md`、`CONTRIBUTING.md`、`docs/ARCHITECTURE.md`、`docs/PROJECT.md`、`docs/ROADMAP.md`、`docs/PRINCIPLES.md` 与 `slides/README.md`（含轨迹可视化页面规划）。
-- **Slice 0 工程脚手架与双模式 CLI**：初始化 `package.json`、`pnpm-lock.yaml`、`tsconfig.json`、`vitest.config.ts`，落地 `src/kernel/`、`src/plugins/probe/`、`src/recipes/baseline/`、`src/cli/` 四个独立模块目录与 9 条行为测试，验证 Cordis v4 依赖门控、可逆副作用回收与 CLI 单次/REPL 优雅退出。
+- 实现有界线性 Loop，接入上下文、当前 Chat Completions 网关、原生思考续接、只读 read_file 和脱敏 JSONL；CLI 默认运行只读 Recipe。
+- 补齐可控行为与集成测试，保留旧探针测试基线；同步配置、限制、事实状态与验证笔记。
+- 补装三项 Loctek 工具及人类汇总文档。网页聊天仅有待确认设计，未改变默认入口或会话行为。
 
 ## Files Changed
 
-```text
-M	AGENTS.md
-M	CONTRIBUTING.md
-M	README.md
-M	docs/ARCHITECTURE.md
-M	docs/PRINCIPLES.md
-M	docs/PROJECT.md
-M	docs/ROADMAP.md
-M	slides/README.md
-A	.changes/adr/ADR-003-ts-cordis-trajectory-and-hitl-gate.md
-A	.changes/intents/main/2026-12-22T15-31-00-000Z-intent.md
-A	.changes/personal/recorder-185fe5aef3e266c6/2026-12-22/afd9a94a-d749-442c-94d9-3991d0c6c8c4.md
-M	.changes/pr/main.md
-A	.changes/session-notes/2026-12-22-slice0-cli-scaffold.md
-A	.changes/session-notes/2026-12-22-ts-cordis-and-hitl-gate.md
-A	package.json
-A	pnpm-lock.yaml
-A	tsconfig.json
-A	vitest.config.ts
-A	src/cli/args.ts
-A	src/cli/cli.test.ts
-A	src/cli/index.ts
-A	src/cli/runner.ts
-A	src/kernel/index.ts
-A	src/kernel/types.ts
-A	src/plugins/probe/echo-plugin.ts
-A	src/plugins/probe/index.ts
-A	src/plugins/probe/probe.test.ts
-A	src/plugins/probe/service.ts
-A	src/recipes/baseline/baseline.test.ts
-A	src/recipes/baseline/create-baseline.ts
-A	src/recipes/baseline/index.ts
-```
-
-## Related Issues
-
-- 无（阶段 0 架构奠基与 Slice 0 脚手架建设，关联 ADR-003）。
-
-## Multi-Issue Reason
-
-N/A
+- `src/kernel/`：领域协议、执行循环、取消/预算/工具配对与契约测试。
+- `src/plugins/`、`src/recipes/read-only/`、`src/cli/`：协议适配、只读权限、脱敏/轨迹、生命周期与集成测试。
+- `docs/`、README / CONTRIBUTING、`slides/README.md`：使用说明、实现边界、知识与待同步登记。
+- `tools/loctek/`、规则入口与 `.changes/`：补装工具、意图、证据和逐项归属；逐文件职责见下方 intent。
 
 ## Behavior To Preserve
 
-- 保留 `AGENTS.md` 中 Loctek Spec 与 Loctek Personal Records v1 全部原文与既有文档结构。
-- 坚持方案 B 模块隔离约束：仅通过模块 `index.ts` 出口互引，`src/kernel/` 不依赖外部框架或上层模块。
-- 保持 Cordis v4 通过 `appFiber.dispose()` 彻底销毁、REPL 通过异步迭代器在 EOF / `SIGINT` / `/exit` 下必走 `finally` 清理的行为。
-- 严格区分用户已确认决策与助手补全的默认细则，不混淆归属。
+- 内核不依赖 SDK、UI 或存储；简单结束，无自动重试/规划/恢复。
+- 原生思考续接、工具 ID 配对、参数和文件权限检查、有界预算及取消，未知结果保持 unknown。
+- 实际请求先脱敏记录再发送；密钥、私有连接与原始思考不落盘。`.env`、`runs/` 和构建产物不提交。
+- 旧探针清理行为、项目既有 Loctek 修正、用户确认与 AI 提案的区分。
 
 ## Validation
 
-- `pnpm typecheck`：通过（0 错误）。
-- `pnpm test`：通过（3 个测试文件、9 条用例全绿）。
-- `pnpm dev -- run "ping"` 与管道 REPL 退出冒烟：通过（确认挂载、执行与 Cordis 级联清理）。
-- `node tools/loctek/validate-intent.mjs`、`node tools/loctek/validate-acceptance.mjs`、`node tools/loctek/record-personal.mjs . --check`、`git diff --cached --check`：通过。
-- 未执行项：真实模型集成测试（Slice 0 未接模型）；Windows 下 `check-permissions.mjs` 存在 `stat.uid === 0` 误报未作为通过依据；远端 CI 待推送验证。
+- 本次 typecheck / build 通过；5 文件 54 条测试全通过，未调用真实模型。
+- L0 无知识项命中；L1 已检查边界、回归、安全和资源，无源码阻断项。
+- Loctek 权限、intent、10 条个人记录、知识格式和文档同步检查通过；零条 acceptance/结构化知识检查不代替功能验收。
+- 历史真实闭环：[验收报告](../test-reports/2026-12-23-minimal-loop.md)，2 次模型、1 次工具、1828 Token。当前已知敏感值扫描无命中。
 
 ## Risks
 
-- 引入高风险依赖文件 `package.json`、`pnpm-lock.yaml`，其中 `cordis@4.0.0-rc.16` 为候选版，后续升级正式版需复跑契约测试。
-- `.env.example` 因命中 `.changes/config.yml` 的 `.env.*` 拦截规则未纳入本次提交。
-- 尚未包含 Main Loop、真实工具、模型适配与轨迹文件落盘实现。
+CLI 会使用已配置服务并发送受限工作区文件，可能产生费用；只验证当前网关与单场景。文件边界不是 OS 沙箱，取消不证明远端已停止计费。网页/全局 Harnevo 命令/跨轮会话未实现；设计仍待确认。全局 skill 来源锁仍有 root 权限尾项。旧项目脚本/配置保留，GOALS 仍为模板，旧 ADR 尚未进入新汇总。改动较大，合并或发版前建议补做 loctek-test-review（L2）。
 
 ## Rollback Plan
 
-执行 `git revert <commit>` 即可回滚全部 Slice 0 脚手架、ADR-003、文档同步与本次 intent；个人关联记录如需更正归属应新增 `supersedes` 记录而非覆写历史。
+按 intent 的文件职责分离撤回，或使用 git revert；恢复旧默认入口时同步文档。保留用户 .env / runs 与此前历史。全局 skill 使用独立备份回滚，不由本仓库提交处理。
 
 ## Loctek Records
 
-- Intent: `.changes/intents/main/2026-12-22T15-31-00-000Z-intent.md`
-- ADR: `.changes/adr/ADR-003-ts-cordis-trajectory-and-hitl-gate.md`
-- Session Notes: `.changes/session-notes/2026-12-22-ts-cordis-and-hitl-gate.md`, `.changes/session-notes/2026-12-22-slice0-cli-scaffold.md`
-- Personal Record: `.changes/personal/recorder-185fe5aef3e266c6/2026-12-22/afd9a94a-d749-442c-94d9-3991d0c6c8c4.md`
+- Intent: `.changes/intents/main/2026-12-23T10-37-18-261Z-intent.md`
+- Decisions: `.changes/adr/ADR-004-minimal-loop-and-native-thinking.md`
+- Work: `.changes/work-reports/2026-12-23-minimal-loop.md`
+- Provenance: `.changes/session-notes/2026-12-23-checkpoint-commit.md` 及其中引用的会话记录。用户真实身份未知；Git 作者不代表决策归属。

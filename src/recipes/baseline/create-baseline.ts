@@ -1,5 +1,5 @@
 /**
- * 默认基线装配清单（Baseline Recipe · Slice 0）
+ * 探针基线装配清单（Baseline Recipe · Slice 0，非当前默认 CLI 入口）
  *
  * 职责：创建 Cordis 上下文，按声明式清单挂载当前阶段插件，并对外暴露符合
  * `HarnessRuntime` 契约的运行与回收接口。

@@ -1,6 +1,10 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
 import { parseCliArgs, runCli } from './index.js'
+import { createBaselineRuntime } from '../recipes/baseline/index.js'
+
+// Why: CLI 行为测试显式注入旧探针；不能因本机 .env 已填写而意外调用真实付费模型。
+const probeRuntime = (onLifecycleLog: (message: string) => void) => createBaselineRuntime({ onLifecycleLog })
 
 describe('cli/args', () => {
   it('parses repl, run, leading --, help and invalid commands', () => {
@@ -22,6 +26,7 @@ describe('cli/runner', () => {
     const err: string[] = []
 
     const exitCode = await runCli(['run', 'ping'], {
+      createRuntime: probeRuntime,
       writeOut: (line) => out.push(line),
       writeErr: (line) => err.push(line),
     })
@@ -54,6 +59,7 @@ describe('cli/runner', () => {
     input.end('hello repl\n/exit\n')
 
     const exitCode = await runCli([], {
+      createRuntime: probeRuntime,
       input,
       output,
       writeOut: (line) => out.push(line),
@@ -75,6 +81,7 @@ describe('cli/runner', () => {
     input.end('first\nsecond\n')
 
     const exitCode = await runCli([], {
+      createRuntime: probeRuntime,
       input,
       output,
       writeOut: (line) => out.push(line),

@@ -2,7 +2,7 @@
  * `cli` 模块唯一公开出口兼可执行入口。
  *
  * 职责：暴露 CLI 参数解析与执行函数；直接通过 `tsx src/cli/index.ts` 启动时执行命令行程序。
- * 边界与依赖方向：作为最外层交互入口，仅依赖 `kernel` 与 `recipes/baseline` 的公开出口。
+ * 边界与依赖方向：作为最外层交互入口，仅依赖 `kernel` 与 `recipes/read-only` 的公开出口。
  */
 
 import { pathToFileURL } from 'node:url'
