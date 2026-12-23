@@ -41,6 +41,7 @@ export const workbenchClientScript = `(function () {
     inspector: document.getElementById('inspector'),
     resizer: document.getElementById('resizer'),
     workspaceBadge: document.getElementById('workspace-badge'),
+    modeBadge: document.getElementById('mode-badge'),
     statusDot: document.getElementById('status-dot'),
     statusText: document.getElementById('status-text'),
     thinkingBadge: document.getElementById('thinking-badge'),
@@ -164,6 +165,14 @@ export const workbenchClientScript = `(function () {
     els.workspaceBadge.textContent = info.workspaceName;
     els.workspaceBadge.title = info.workspaceRoot;
 
+    if (els.modeBadge) {
+      const isCoding = info.mode === 'coding';
+      els.modeBadge.textContent = isCoding ? 'Mode: CODING' : 'Mode: READ-ONLY';
+      els.modeBadge.style.display = 'inline-flex';
+      els.modeBadge.style.borderColor = isCoding ? 'var(--border-accent)' : 'var(--border-subtle)';
+      els.modeBadge.style.color = isCoding ? 'var(--accent)' : 'var(--text-secondary)';
+    }
+
     const active = info.activeRun;
     els.statusDot.className = 'status-dot ' + (active ? 'running' : info.runtimeReady ? 'ready' : 'error');
     els.statusText.textContent = active
@@ -203,9 +212,10 @@ export const workbenchClientScript = `(function () {
 
     const currentSession = state.sessionCache.get(state.currentSessionId);
     const ctxCount = currentSession ? currentSession.contextTurnCount : 0;
+    const modeLabel = info.mode === 'coding' ? '编码模式（受控读写与命令）' : '只读探索模式';
     els.contextHint.textContent = ctxCount > 0
-      ? '同会话连续上下文 · 已携带 ' + ctxCount + ' 轮已完成对话'
-      : '只读仓库问答 · Enter 发送 · Shift+Enter 换行';
+      ? modeLabel + ' · 同会话连续上下文（已携带 ' + ctxCount + ' 轮）'
+      : modeLabel + ' · Enter 发送 · Shift+Enter 换行';
   }
 
   function renderSidebar() {
@@ -249,8 +259,8 @@ export const workbenchClientScript = `(function () {
       return '<div class="stage-step ' + cls + '"><span class="stage-pip"></span><span>' + labels[key] + '</span></div>';
     }).join('');
 
-    const toolPill = activeRun.activeToolPath
-      ? '<span class="badge badge-info">read_file · ' + escapeHtml(activeRun.activeToolPath) + '</span>'
+    const toolPill = activeRun.activeToolName
+      ? '<span class="badge badge-info">' + escapeHtml(activeRun.activeToolName + (activeRun.activeToolPath ? ' · ' + activeRun.activeToolPath : '')) + '</span>'
       : '';
 
     return (
@@ -274,9 +284,12 @@ export const workbenchClientScript = `(function () {
     if (!session || session.turns.length === 0) {
       const budget = state.info && state.info.budget;
       const wsName = state.info ? state.info.workspaceName : 'Workspace';
+      const toolsText = state.info && Array.isArray(state.info.toolNames) && state.info.toolNames.length > 0
+        ? state.info.toolNames.join(' / ')
+        : 'read_file';
       const specs = [
         '工作区 · ' + wsName,
-        '工具 · read_file（只读受限）',
+        '工具 · ' + toolsText,
         budget ? '步数上限 · ' + budget.maxSteps : '有界循环',
         budget ? 'Token 上限 · ' + budget.maxTotalTokens.toLocaleString() : '透明脱敏轨迹',
       ];

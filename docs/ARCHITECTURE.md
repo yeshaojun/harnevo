@@ -18,7 +18,7 @@
 
 循环在最终回答、用户取消、达到步数/预算限制或不可恢复错误时结束，并显式记录结束原因（`StopReason`）。
 
-首版按 [ADR-004](../.changes/adr/ADR-004-minimal-loop-and-native-thinking.md) 实现原生思考 + 简单结束，不增加显式规划、阶段路由或 ABC 周期检测。CLI 默认通过 `recipes/read-only` 装配 `context-basic`、`model-openai-chat`、`tools-readonly`、`trace-jsonl` 四个服务；Slice 0 探针留作显式注入的生命周期测试基线。
+首版按 [ADR-004](../.changes/adr/ADR-004-minimal-loop-and-native-thinking.md) 实现原生思考 + 简单结束，不增加显式规划、阶段路由或 ABC 周期检测。默认 `recipes/read-only` 装配 `context-basic`、`model-openai-chat`、`tool-registry`（挂载独立插件 `tool-read-file`）与 `trace-jsonl` 四个槽位服务，并由外层 `src/web` 与全局 `harnevo` CLI 提供本地聊天与轨迹工作台；Slice 0 探针留作显式注入的生命周期测试基线。
 
 ## 2. 三层解耦模型（面向可拆分、可重组与自进化）
 

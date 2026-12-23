@@ -38,6 +38,7 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
           <span class="brand-tag">Observatory</span>
         </div>
         <span id="workspace-badge" class="pill pill-mono">${escapeHtml(payload.workspaceName)}</span>
+        <span id="mode-badge" class="pill pill-mono" style="display:none"></span>
         <span class="pill"><span id="status-dot" class="status-dot"></span><span id="status-text">连接中</span></span>
         <span id="thinking-badge" class="pill pill-mono" style="display:none"></span>
       </div>

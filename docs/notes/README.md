@@ -57,5 +57,7 @@
 | 02 | [最小 Loop 契约与实现对照](02-loop-contracts.md) | `[已实现]`（Code Gate 已通过） | 原生思考、简单结束、领域类型与端口、契约由红转绿 | Slide 03 / 04 / 05 / 13 待同步 |
 | 03 | [自定义网关的原生思考兼容验证](03-model-thinking-gateway-check.md) | `[已验证]`（仅独立 API 冒烟） | 连通性、reasoning_effort 开关差异、推理用量与集成边界 | Slide 04 / 05 待同步 |
 | 04 | [最小只读 Loop](04-minimal-loop.md) | `[已验证]`（54 条测试 + 单场景真实闭环） | 线性执行、Cordis 装配、思考续接、只读权限、JSONL 与恢复边界 | Slide 03 / 04 / 05 / 13 待同步 |
-| 05 | [本地聊天与轨迹工作台](05-web-workbench-design.md) | `[理论参考]`（待设计确认） | Web 优先入口、会话边界、阶段进度、安全事件与轨迹交互设计 | 无实现事实变更，确认实施后登记 |
+| 05 | [本地聊天与轨迹工作台](05-web-workbench-design.md) | `[已实现]`（61 条测试 + 浏览器渲染验收） | Web 优先入口、同会话追问、阶段 Loading、安全脱敏事件、SSE 补发与全局 CLI | Slide 03 / 13 待同步 |
+| 06 | [Tool Registry 动态工具注册与路由层](06-tool-registry.md) | `[已实现]`（68 条测试，内核零改动） | 自描述 `ToolSpec`、Cordis 热插拔回收、洋葱中间件、延迟可见性、Fail-Closed 并发评估与独立 `tool-read-file` 插件 | Slide 05 待同步 |
+| 07 | [核心工具集（黄金 6 原语与双模式边界）](07-core-tools.md) | `[已实现]`（78 条测试，双模式显式切换） | 共享工作区路径守卫、`read_file` 分页、`glob`/`grep`、`write_file`、4 级容错 `edit_file`、`bash` + 高危拦截中间件与 `recipes/coding` | Slide 05 / 06 / 11 待同步 |
 | 归档 | [原始导入笔记（2026-07-12）](archive/2026-07-12-harness-raw-note.md) | `[原始归档]` | 来自《得到大脑》的初始完整笔记原文（注：文中外部 OSS 签名图片链接 `Expires=1789033211` 约于 2026-09-10 过期） | — |

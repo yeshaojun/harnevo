@@ -9,7 +9,8 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline/promises'
 import type { HarnessRuntime, LoopResult } from '../kernel/index.js'
-import { createReadonlyRuntime } from '../recipes/read-only/index.js'
+import { createCodingRuntime } from '../recipes/coding/index.js'
+import { createReadonlyRuntime, type HarnessMode } from '../recipes/read-only/index.js'
 import { startWorkbenchServer, type WorkbenchServer, type WorkbenchServerOptions } from '../web/index.js'
 import { formatCliUsage, parseCliArgs } from './args.js'
 
@@ -17,7 +18,7 @@ import { formatCliUsage, parseCliArgs } from './args.js'
 export interface CliDeps {
   writeOut?: (line: string) => void
   writeErr?: (line: string) => void
-  createRuntime?: (onLifecycleLog: (msg: string) => void) => Promise<HarnessRuntime>
+  createRuntime?: (onLifecycleLog: (msg: string) => void, mode?: HarnessMode) => Promise<HarnessRuntime>
   startWorkbench?: (options: WorkbenchServerOptions) => Promise<WorkbenchServer>
   openBrowser?: (url: string) => Promise<boolean>
   workspaceRoot?: string
@@ -56,12 +57,14 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
   const workspaceRoot = deps.workspaceRoot ?? process.cwd()
   const createRuntime =
     deps.createRuntime ??
-    (() =>
-      createReadonlyRuntime({
+    ((_onLifecycleLog: (msg: string) => void, mode: HarnessMode = 'read-only') => {
+      const factory = mode === 'coding' ? createCodingRuntime : createReadonlyRuntime
+      return factory({
         workspaceRoot,
         onProgress: message => writeOut(`[progress] ${message}`),
         onTracePath: path => writeOut(`[trace] ${path}`),
-      }))
+      })
+    })
   const startWorkbench = deps.startWorkbench ?? startWorkbenchServer
   const openBrowser = deps.openBrowser ?? defaultOpenBrowser
   const registerSigint =
@@ -98,6 +101,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     let server: WorkbenchServer
     try {
       server = await startWorkbench({
+        mode: parsed.harnessMode,
         workspaceRoot,
         ...(parsed.port !== undefined ? { port: parsed.port } : {}),
       })
@@ -111,6 +115,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     writeOut('  Harnevo Observatory · 本地聊天与白盒轨迹工作台')
     writeOut(`  访问地址:  ${server.url}`)
     writeOut(`  工作目录:  ${state.workspaceRoot}`)
+    writeOut(`  运行模式:  ${state.mode}${state.toolNames.length ? `（工具: ${state.toolNames.join(', ')}）` : ''}`)
     writeOut(`  运行状态:  ${state.runtimeReady ? '就绪（已加载工作区模型配置）' : `未就绪（${state.runtimeError ?? '缺少 .env'}）`}`)
     if (state.thinking) {
       writeOut(`  原生思考:  ${state.thinking}`)
@@ -151,7 +156,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
 
   let runtime: HarnessRuntime
   try {
-    runtime = await createRuntime(event => writeOut(`[lifecycle] ${event}`))
+    runtime = await createRuntime(event => writeOut(`[lifecycle] ${event}`), parsed.harnessMode)
   } catch (error) {
     writeErr(error instanceof Error ? error.message : '运行时初始化失败。')
     return 1

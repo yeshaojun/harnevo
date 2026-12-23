@@ -7,7 +7,8 @@
 
 import { basename, join, resolve } from 'node:path'
 import type { LoopTraceRecord, Message } from '../kernel/index.js'
-import { createReadonlyRuntime, type ReadonlyRecipeOptions, type ReadonlyRuntime } from '../recipes/read-only/index.js'
+import { createCodingRuntime } from '../recipes/coding/index.js'
+import { createReadonlyRuntime, type HarnessMode, type ReadonlyRecipeOptions, type ReadonlyRuntime } from '../recipes/read-only/index.js'
 import { listDiskTraces, readDiskTrace, summarizeTraceRecords } from './trace-store.js'
 import type {
   ActiveRunSnapshot,
@@ -44,19 +45,27 @@ interface LiveTraceBuffer {
 
 /** 会话管理器构造参数。 */
 export interface SessionManagerOptions {
+  readonly mode?: HarnessMode
   readonly workspaceRoot?: string
   readonly runsDirectory?: string
   readonly createRuntime?: (options: ReadonlyRecipeOptions) => Promise<ReadonlyRuntime>
   readonly recipeOptions?: ReadonlyRecipeOptions
 }
 
-/** 提取脱敏后的单次工具调用路径摘要（仅用于阶段 Loading 展示）。 */
-function extractToolPath(record: Extract<LoopTraceRecord, { type: 'model_response' }>): { name?: string; path?: string } {
+/** 提取脱敏后的单次工具调用关键目标摘要（仅用于阶段 Loading 展示）。 */
+function extractToolTarget(record: Extract<LoopTraceRecord, { type: 'model_response' }>): { name?: string; target?: string } {
   const firstCall = record.response.message.toolCalls[0]
   if (!firstCall) return {}
   const args = firstCall.arguments as Record<string, unknown> | null
-  const path = args && typeof args.path === 'string' ? args.path : undefined
-  return { name: firstCall.name, ...(path ? { path } : {}) }
+  const target =
+    args && typeof args.path === 'string'
+      ? args.path
+      : args && typeof args.pattern === 'string'
+        ? args.pattern
+        : args && typeof args.command === 'string'
+          ? (args.command.length > 40 ? `${args.command.slice(0, 40)}…` : args.command)
+          : undefined
+  return { name: firstCall.name, ...(target ? { target } : {}) }
 }
 
 /** 根据首个问题生成简洁会话标题。 */
@@ -83,6 +92,7 @@ function formatTurnHint(stopReason: string, detail?: string): string | undefined
  * 使 HTTP 层只负责鉴权与路由，且行为测试可直接覆盖无网络与含网络两层契约。
  */
 export class WorkbenchSessionManager {
+  readonly mode: HarnessMode
   readonly workspaceRoot: string
   readonly runsDirectory: string
 
@@ -101,13 +111,16 @@ export class WorkbenchSessionManager {
   private disposed = false
 
   constructor(private readonly options: SessionManagerOptions = {}) {
+    this.mode = options.mode ?? 'read-only'
     this.workspaceRoot = resolve(options.workspaceRoot ?? process.cwd())
     this.runsDirectory = resolve(options.runsDirectory ?? join(this.workspaceRoot, 'runs'))
   }
 
-  /** 初始化底层只读 Runtime；配置缺失时记录可读错误但不阻止查看历史轨迹。 */
+  /** 初始化底层 Runtime；配置缺失时记录可读错误但不阻止查看历史轨迹。 */
   async initialize(): Promise<void> {
-    const factory = this.options.createRuntime ?? createReadonlyRuntime
+    const factory =
+      this.options.createRuntime ??
+      (this.mode === 'coding' ? createCodingRuntime : createReadonlyRuntime)
     try {
       this.runtime = await factory({
         ...this.options.recipeOptions,
@@ -137,6 +150,8 @@ export class WorkbenchSessionManager {
   async getState(): Promise<WorkbenchStateSnapshot> {
     const traces = await this.listTraces()
     return {
+      mode: this.runtime?.mode ?? this.mode,
+      toolNames: this.runtime ? [...this.runtime.toolNames] : [],
       workspaceName: basename(this.workspaceRoot) || this.workspaceRoot,
       workspaceRoot: this.workspaceRoot,
       runsDirectoryName: basename(this.runsDirectory),
@@ -495,15 +510,15 @@ export class WorkbenchSessionManager {
     }
     if (record.type === 'model_response') {
       if (record.response.message.toolCalls.length > 0) {
-        const toolInfo = extractToolPath(record)
+        const toolInfo = extractToolTarget(record)
         return {
           ...current,
           stage: 'tool_executing',
-          stageLabel: toolInfo.path
-            ? `正在执行 ${toolInfo.name ?? '工具'} · ${toolInfo.path}`
+          stageLabel: toolInfo.target
+            ? `正在执行 ${toolInfo.name ?? '工具'} · ${toolInfo.target}`
             : `正在执行工具 ${toolInfo.name ?? ''}…`,
           ...(toolInfo.name ? { activeToolName: toolInfo.name } : {}),
-          ...(toolInfo.path ? { activeToolPath: toolInfo.path } : {}),
+          ...(toolInfo.target ? { activeToolPath: toolInfo.target } : {}),
         }
       }
       return {

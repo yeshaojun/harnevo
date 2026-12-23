@@ -27,8 +27,9 @@ corepack pnpm@8.15.9 test
 corepack pnpm@8.15.9 build
 
 # 链接全局命令后，在任意含 .env 的工作目录直接启动本地网页工作台：
-harnevo                       # 默认启动本地网页并自动打开浏览器（支持 --port <端口> / --no-open）
-harnevo chat                  # 进入终端交互式 REPL 模式
+harnevo                       # 默认以 read-only 模式启动本地网页并自动打开浏览器
+harnevo --mode coding         # 显式开启 coding 模式（含 write_file / edit_file / bash + 高危拦截）
+harnevo chat                  # 进入终端交互式 REPL 模式（支持 --mode coding）
 harnevo run "请先读取 README.md，再解释 Harnevo 的名称含义。"
 
 # 或在仓库内直接通过 tsx 运行：

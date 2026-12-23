@@ -41,3 +41,5 @@
 | Slide 03 / 04 / 05 / 13（待同步） | [当前简化范围与 Loop 契约](../docs/notes/02-loop-contracts.md) | `THEORY`（HTML 示例待换） | 1B 已通过，原 31 条红灯已转绿；应由 04 笔记更新真实消息流，不把显式规划/ABC 检测标成已实现 |
 | Slide 04 / 05（待同步） | [自定义网关思考验证](../docs/notes/03-model-thinking-gateway-check.md) | `THEORY`（HTML 示例待换） | 可补充“HTTP 200 不等于思考开关有效”和 high/none 差异；独立 API 证据与后续 Loop 验收分别引用 |
 | Slide 03 / 04 / 05 / 13（当前已具备同步证据） | [最小只读 Loop](../docs/notes/04-minimal-loop.md) | `THEORY`（本轮仅登记，未改 HTML） | 可更新为真实 2 次模型/1 次工具/1828 Token、54 条测试、受限文件与 JSONL；每个机制单独升级，不将全套理论动画整体标为已验证 |
+| Slide 05（待同步） | [Tool Registry 动态工具注册与路由层](../docs/notes/06-tool-registry.md) | `THEORY`（本轮仅登记，未改 HTML） | 已落地 `tool-registry` + `tool-read-file`（Cordis 自动回收、洋葱中间件、Fail-Closed 并发判定、延迟可见性）；可在 Slide 05 升级 Tool Registry 部分为 `IMPLEMENTED`（不含 Offload/多工具实装） |
+| Slide 05 / 06 / 11（待同步） | [核心工具集（黄金 6 原语与双模式边界）](../docs/notes/07-core-tools.md) | `THEORY`（本轮仅登记，未改 HTML） | 已落地 `read_file` 分页、`glob`、`grep`、`write_file`、4 级容错+唯一性 `edit_file`、`bash` 进程组强杀与基础高危拦截中间件（不含人工审批 UI 与并行调度） |

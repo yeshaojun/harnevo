@@ -102,6 +102,7 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
   const sessionToken = randomBytes(24).toString('hex')
 
   const manager = new WorkbenchSessionManager({
+    mode: options.mode,
     workspaceRoot,
     runsDirectory: options.runsDirectory,
     createRuntime: options.createRuntime,

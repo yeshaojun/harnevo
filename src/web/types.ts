@@ -6,7 +6,7 @@
  */
 
 import type { LoopBudget, LoopTraceRecord, ModelUsage, StopReason, ThinkingMode } from '../kernel/index.js'
-import type { ReadonlyRecipeOptions, ReadonlyRuntime } from '../recipes/read-only/index.js'
+import type { HarnessMode, ReadonlyRecipeOptions, ReadonlyRuntime } from '../recipes/read-only/index.js'
 
 /** 运行中的实时阶段（非逐字流式，真实反映 Loop 所处执行节点）。 */
 export type RunStage =
@@ -145,6 +145,10 @@ export interface ActiveRunSnapshot {
 
 /** 顶部状态栏与前端引导所需的工作区脱敏元信息。 */
 export interface WorkbenchStateSnapshot {
+  /** 当前运行模式（默认 read-only；显式指定时为 coding）。 */
+  readonly mode: HarnessMode
+  /** 当前已激活暴露给模型的工具名称列表。 */
+  readonly toolNames: readonly string[]
   /** 工作区目录名（仅 basename）。 */
   readonly workspaceName: string
   /** 工作区绝对路径（仅用于本机开发者识别当前启动目录）。 */
@@ -204,6 +208,8 @@ export type WorkbenchStreamEvent =
 
 /** 启动本地 Web 工作台服务的配置选项。 */
 export interface WorkbenchServerOptions {
+  /** 运行模式，默认 read-only（只读探索）；显式设为 coding 时启用读写与受控命令工具。 */
+  readonly mode?: HarnessMode
   /** 绑定的工作区根目录，默认 process.cwd()。 */
   readonly workspaceRoot?: string
   /** 轨迹存储目录，默认 <workspaceRoot>/runs。 */
