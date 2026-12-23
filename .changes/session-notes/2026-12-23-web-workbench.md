@@ -6,41 +6,49 @@
 
 ## 用户决策
 
-- 已明确的目标：全局命令入口、友好的问答/loading、网页可视化轨迹；优先通过网页聊天使用。
+- 已明确的目标：全局命令入口、友好的问答/loading、网页可视化轨迹；优先通过网页聊天使用；要求网页样式高级、交互优雅，先走通端到端流程以便后续继续演进 Harness。
 - 保留既有已确认范围：接入已验证的模型与原生思考；暂不加入显式任务规划、路由和复杂结束策略。
-- 未确认：默认命令由 REPL 改为网页、同会话连续追问、技术栈、事件协议与具体页面布局。这些均为 AI 提案，不能由本次笼统的体验需求推定为已确认。
+- 2026-12-23 21:33 用户回复“全部推荐”，明确确认 3 项关键旋钮：
+  - **1A（全局 CLI 默认入口）**：`harnevo` 直接启动网页工作台，同时保留 `harnevo run "<问题>"` 和 `harnevo chat`（终端 REPL）。
+  - **2A（同会话连续追问）**：仅把成功完成（`stopReason === 'completed'`）的问答保存在服务进程内存并显式传入后续上下文；失败/取消保留在 UI 与轨迹但不污染上下文；刷新只重放事件/轨迹，服务重启后旧轨迹只读可查看。
+  - **3A（交付节奏）**：一次性走通完整闭环（契约与行为测试 + 实现 + 构建 + 全局链接 CLI + 验证）。
 
 ## 实现方式
 
-本轮先提供微设计卡与独立交互草图，遵守 AGENTS.md 第 10 条的新模块 Design Gate；不编写 Web 生产实现，不改内核、默认命令或全局安装。设计见 `docs/notes/05-web-workbench-design.md`。
+用户确认 1A / 2A / 3A 后，已完成端到端闭环实现并保持极薄内核与单包物理目录边界：
 
-AI 建议 Web 优先：全局命令在启动目录加载工作区，Node 本地服务复用 Recipe，通过 SSE 展示已落盘、已脱敏事件，网页同时显示聊天与 Round → Request → Record。现有轨迹中的 `JsonlTraceOptions.onRecord` 回调收到的是原始副本，**不能直接转发给浏览器**；应先统一安全事件出口，并测试落盘/推送使用相同脱敏数据。原生思考正文保持脱敏，不伪造可展示的模型思考过程。
-
-连续追问为 AI 建议：会话层保存已完成问答并显式传入上下文；核心 Loop 仍执行单个 Round。历史容量按现有上下文限制处理，超限明确报错，首版不静默压缩。刷新只重放轨迹，绝不重放模型或工具。具体协议先交接口与行为测试，再按 Code Gate 填实现。
-
-## 替代方案（AI 建议暂不采用，待用户审阅）
-
-- 只美化 CLI：无法满足首选网页聊天与可视化轨迹。
-- 每次轮询 JSONL：不利于统一实时事件与状态；建议 SSE + HTTP 命令。
-- 浏览器直连模型：会把密钥、供应商协议和预算策略散入 UI，建议由本地服务承担。
-- 首版引入数据库、任务恢复、规划器、Token 流式输出：超过当前交互闭环，延期另议。
+1. **内核与安全轨迹出口**：
+   - `src/kernel/loop-types.ts`、`src/kernel/loop.ts`：向后兼容地为 `LoopOptions` 增加可选 `initialMessages`（由外层会话显式传入已完成对话），并在 `LoopResult` 返回 `roundId`。
+   - `src/plugins/trace-jsonl/index.ts`：先执行统一脱敏再落盘，落盘成功后才把同一份已脱敏记录的克隆传给 `onRecord`，消除原始 `copy` 直通外层的泄露隐患。
+   - `src/recipes/read-only/index.ts`：透出 `ReadonlyRuntime.runWithHistory`、`onRedactedRecord` 与工作区/预算/思考元信息。
+2. **本地 Web 聊天与轨迹工作台（`src/web/`，仅经 `index.ts` 暴露）**：
+   - `src/web/trace-store.ts`：只读扫描 `runs/*.jsonl`，对未结束或截断 JSONL 标为 `incomplete: true` 不崩溃。
+   - `src/web/session-manager.ts`：进程内会话管理、单任务并发锁、仅成功完成轮次进入后续上下文、失败/取消不污染上下文、SSE 有序事件缓冲与 `Last-Event-ID` 断线补发（不重跑）。
+   - `src/web/server.ts`：Node 原生 `node:http` + SSE，强制仅绑定回环地址（默认 `127.0.0.1`），写接口校验同源 `Origin` 与本次启动生成的 `X-Harnevo-Token`。
+   - `src/web/ui/`：Observatory Atelier 精密仪器风双主题 UI（深邃炭墨默认 + 暖纸浅色切换）、实时四阶段 Loading 轨道与计时/停止、安全 Markdown 渲染器（禁原始 HTML 与危险协议）、Round → Request → Record 可视化时间线与脱敏 JSON 检视。
+3. **全局 CLI 入口（`src/cli/` + `package.json`）**：
+   - `harnevo` 默认启动本地网页工作台（支持 `--port` / `-p` / `--no-open`），保留 `harnevo chat`（终端 REPL）与 `harnevo run "<prompt>"`。
+   - `src/cli/index.ts` 增加 `#!/usr/bin/env node` 并使用 `realpathSync` 规范化入口判定，支持通过全局符号链接从任意工作目录启动并正确读取该目录 `.env` 与 `runs/`。
+   - `package.json` 配置 `bin.harnevo -> dist/cli/index.js`，构建脚本自动设置 `0755` 权限，已链接到 `/opt/homebrew/bin/harnevo`。
 
 ## 已知限制
 
-设计待确认，交互草图全部为示例数据且不调用模型。当前真实产品仍是每问独立的 CLI；无 Web 服务、全局 bin 和跨轮会话。已存 JSONL 只能浏览 Round，不包含可恢复的会话状态。真实请求仍为非流式，因此首版 loading 应显示执行阶段，而非伪装逐 Token 输出。脱敏是既定规则，不代表可任意公开整份仓库记录。
+- 进程内会话不落盘持久化，服务重启后需新开对话，历史 `runs/*.jsonl` 仍可只读浏览。
+- 真实模型响应仍为非 Token 逐字流式，前端以实时执行阶段与计时呈现进度。
+- 原生思考正文保持脱敏，前端仅展示思考开关状态与供应商实际返回的用量，不伪造推理过程。
+- 本轮全部自动验证使用隔离 HTTP 替身，未额外消耗真实付费模型额度；真实模型在网页端的首轮与追问交互待用户直接在已启动的工作台体验验证。
 
 ## 影响面
 
-拟影响 CLI 入口、外层会话/本地 Web 模块、Recipe 的历史与安全事件接口、构建资产、使用文档与行为测试；尽量复用核心消息与循环，不让 kernel 依赖 HTTP 或浏览器。本轮实际仅增加设计与协作记录。
+`src/kernel/loop-types.ts`、`src/kernel/loop.ts`、`src/plugins/trace-jsonl/index.ts`、`src/recipes/read-only/index.ts`、`src/web/*`（新增）、`src/cli/*`、`package.json`、`README.md`、`docs/notes/05-web-workbench-design.md`。
 
 ## 回滚计划
 
-本轮仅设计，可撤回新文档与草图。未来实现若出现旧 run 行为回归、敏感事件泄露、重复执行或全局命令工作区定位错误，先关闭 Web 默认入口并保留旧 CLI；具体回滚随实施记录补齐。
+删除 `/opt/homebrew/bin/harnevo` 软链并按 git diff 回退 `src/web/`、`src/cli/`、`package.json` 及 `kernel`/`trace-jsonl`/`read-only` 的增量改动即可恢复纯终端 CLI 基线；不影响已有 `.env` 与 `runs/*.jsonl`。
 
 ## 本轮验证与交付边界
 
-- 已生成独立的聊天/轨迹交互草图（示例数据）：发送、三阶段等待、停止、选择运行/步骤、详情/JSON 与窄屏切换。
-- `visualize/scripts/render.py <fragment> --check` 通过；Node `vm.Script` 语法检查通过。静态检查不等于浏览器布局与交互验收。
-- 浏览器连接只提供当前应用标签，打开本地预览返回 queued、标签列表为空；未完成浏览器端交互和窄屏实测，不宣称通过。
-- 本轮未改生产代码、未新增依赖、未调用真实模型，故没有重跑既有 54 条运行时测试。既有测试数量来自上轮验收，不能视为 Web 验收。
-- 设计待确认，保持本记录活跃；不归档本任务，不实际归档整个 main 分支。
+- `corepack pnpm@8.15.9 typecheck` 通过（零报错）。
+- `corepack pnpm@8.15.9 test` 全部通过（6 个测试文件，61 条用例，含前端 `vm.Script` 语法校验、Markdown XSS 防护、全链路 HTTP/SSE/脱敏/多轮上下文/并发锁/停止取消/不完整 JSONL 容错与 CLI 入口行为测试）。
+- `corepack pnpm@8.15.9 build` 通过，`dist/cli/index.js` 自动具备 `0755` 权限；已链接至 `/opt/homebrew/bin/harnevo` 并在 `/tmp` 目录验证 `harnevo --help` 可直接运行。
+- 本轮已通过 `harnevo --port 18739 --no-open` 启动本地工作台并通过内置浏览器进行页面渲染与交互验收。

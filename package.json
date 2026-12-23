@@ -4,9 +4,12 @@
   "private": true,
   "description": "An experimental agent harness, built from scratch.",
   "type": "module",
+  "bin": {
+    "harnevo": "dist/cli/index.js"
+  },
   "scripts": {
     "dev": "tsx src/cli/index.ts",
-    "build": "tsc",
+    "build": "tsc && node -e \"import('node:fs').then(fs=>fs.chmodSync('dist/cli/index.js',0o755))\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"

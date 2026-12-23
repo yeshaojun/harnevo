@@ -1,0 +1,119 @@
+/**
+ * Harnevo 本地工作台 HTML 入口渲染器。
+ *
+ * 职责：生成无内联脚本执行的语义化单页骨架，仅通过 JSON script 块安全注入本次服务的会话凭据与非敏感工作区名。
+ */
+
+import { escapeHtml } from './markdown.js'
+
+/** 注入前端的非敏感启动态参数（绝不包含 API key、私有 baseUrl 或私有 modelId）。 */
+export interface HtmlBootstrapPayload {
+  readonly sessionToken: string
+  readonly workspaceName: string
+}
+
+/** 防止 JSON 文本中的 `<` 闭合 `<script>` 标签。 */
+function safeJsonEmbed(payload: HtmlBootstrapPayload): string {
+  return JSON.stringify(payload).replace(/</g, '\\u003c')
+}
+
+/** 渲染工作台主页 HTML。 */
+export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
+  return `<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Harnevo · ${escapeHtml(payload.workspaceName)}</title>
+  <link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" id="toggle-sidebar-btn" class="icon-btn" title="折叠 / 展开左侧栏">☰</button>
+        <div class="brand">
+          <span class="brand-mark">Hv</span>
+          <span class="brand-name">Harnevo</span>
+          <span class="brand-tag">Observatory</span>
+        </div>
+        <span id="workspace-badge" class="pill pill-mono">${escapeHtml(payload.workspaceName)}</span>
+        <span class="pill"><span id="status-dot" class="status-dot"></span><span id="status-text">连接中</span></span>
+        <span id="thinking-badge" class="pill pill-mono" style="display:none"></span>
+      </div>
+      <div class="topbar-right">
+        <div class="mobile-tabs" role="tablist" aria-label="移动视图切换">
+          <button type="button" class="mobile-tab active" data-view="chat">对话</button>
+          <button type="button" class="mobile-tab" data-view="trace">轨迹</button>
+        </div>
+        <button type="button" id="theme-btn" class="icon-btn">浅色</button>
+        <button type="button" id="toggle-inspector-btn" class="icon-btn active" title="折叠 / 展开轨迹面板 (⌘.)">轨迹面板</button>
+      </div>
+    </header>
+
+    <div id="workspace" class="workspace" data-mobile-view="chat">
+      <aside id="sidebar" class="sidebar" aria-label="会话与历史轨迹">
+        <div class="sidebar-head">
+          <button type="button" id="new-session-btn" class="btn-new-session">
+            <span>＋ 新建对话</span>
+            <kbd>⌘K</kbd>
+          </button>
+        </div>
+        <div class="sidebar-scroll">
+          <div class="sidebar-section-title"><span>当前会话</span></div>
+          <div id="session-list"></div>
+          <div class="sidebar-section-title"><span>轨迹记录 (runs/)</span><span id="trace-count">0</span></div>
+          <div id="trace-list"></div>
+        </div>
+      </aside>
+
+      <main class="chat-pane" aria-label="对话工作区">
+        <div id="config-banner" class="config-banner" style="display:none"></div>
+        <div id="chat-scroll" class="chat-scroll">
+          <div id="chat-column" class="chat-column"></div>
+        </div>
+        <div class="composer-dock">
+          <div class="composer-shell">
+            <textarea
+              id="composer-input"
+              class="composer-input"
+              rows="1"
+              placeholder="向当前工作区提问，例如：请读取 README.md 并总结当前项目架构…"
+              aria-label="提问输入框"
+            ></textarea>
+            <div class="composer-footer">
+              <div id="context-hint" class="composer-hints">只读仓库问答 · Enter 发送 · Shift+Enter 换行</div>
+              <button type="button" id="send-btn" class="btn-send">发送 ↵</button>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <div id="resizer" class="resizer" title="拖拽调节轨迹面板宽度"></div>
+
+      <aside id="inspector" class="inspector" aria-label="白盒轨迹检视器">
+        <div class="inspector-head">
+          <div class="inspector-title-group">
+            <div class="inspector-title">执行轨迹</div>
+            <div id="inspector-subtitle" class="inspector-subtitle">Round → Request → Record</div>
+          </div>
+          <div class="inspector-actions">
+            <div class="segmented" role="tablist">
+              <button type="button" id="mode-timeline-btn" class="active">时间线</button>
+              <button type="button" id="mode-json-btn">JSON</button>
+            </div>
+            <button type="button" id="copy-trace-btn" class="icon-btn" style="height:28px;padding:0 10px;" disabled>复制</button>
+          </div>
+        </div>
+        <div id="inspector-summary" class="inspector-summary" style="display:none"></div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </aside>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script id="harnevo-bootstrap" type="application/json">${safeJsonEmbed(payload)}</script>
+  <script src="/assets/app.js"></script>
+</body>
+</html>`
+}

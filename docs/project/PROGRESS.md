@@ -11,12 +11,13 @@
 
 - 活跃目标：2 / 总目标：2
 - 进行中/待办 Issue：0 · 已归档完成 Issue：0
-- 无 Issue 直提进展（性能优化/零散修复等）：4
+- 无 Issue 直提进展（性能优化/零散修复等）：5
 
 ## [G-01] 核心功能与需求交付（进行中）
 > 按计划交付当前迭代的核心用户功能，并保持已有主流程回归稳定。
 
 ### 直提进展（无 Issue）
+- `2026-12-23` 完成零框架本地 Web 工作台（Observatory Atelier 双主题、阶段 Loading、Round->Request->Record 轨迹可视化、同会话追问与 SSE 补发）及全局 harnevo 入口。（[intent](../../.changes/intents/main/2026-12-23T13-48-44-677Z-intent.md) · `main`）
 - `2026-12-23` 跑通原生思考与 read_file 最小闭环，补齐 Loctek 工具；网页聊天仍为待确认设计。（[intent](../../.changes/intents/main/2026-12-23T10-37-18-261Z-intent.md) · `main`）
 
 ## [G-02] 性能优化与缺陷治理（进行中）

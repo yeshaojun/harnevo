@@ -17,7 +17,7 @@ export interface JsonlTraceOptions {
   redact: (value: unknown) => unknown
   /** 保存路径通知，用于 CLI 定位与验证，不携带请求内容。 */
   onPath?: (path: string) => void
-  /** 事件摘要通知；观察器不得改变已保存记录。 */
+  /** 已落盘且已脱敏的事件通知；观察器与 JSONL 文件共享同一份脱敏结果，不得改变已保存记录。 */
   onRecord?: (record: LoopTraceRecord) => void
 }
 
@@ -37,7 +37,9 @@ export class JsonlTrace extends Service implements TrajectoryObserver {
       if (!/^[A-Za-z0-9-]{1,80}$/.test(copy.roundId) || !/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(copy.at)) throw new Error('trace_id_invalid')
       await mkdir(this.options.directory, { recursive: true, mode: 0o700 })
       let path = this.paths.get(copy.roundId)
-      const line = JSON.stringify(this.options.redact(copy)) + '\n'
+      // Why: 先统一脱敏再落盘，并将同一份已脱敏记录派发给观察者/SSE，杜绝原始密钥或思考正文泄露到外层 UI。
+      const redacted = this.options.redact(copy) as LoopTraceRecord
+      const line = JSON.stringify(redacted) + '\n'
       if (!path) {
         if (copy.type !== 'round_started') throw new Error('trace_round_missing')
         path = join(this.options.directory, `${copy.at.replace(/[:.]/g, '-')}-${copy.roundId}.jsonl`)
@@ -46,7 +48,7 @@ export class JsonlTrace extends Service implements TrajectoryObserver {
         try { this.options.onPath?.(path) } catch { /* 观察通知失败不影响已完成的落盘。 */ }
       } else await appendFile(path, line, { mode: 0o600 })
       if (copy.type === 'round_finished') this.paths.delete(copy.roundId)
-      try { this.options.onRecord?.(copy) } catch { /* UI 通知不能回滚或重放工具。 */ }
+      try { this.options.onRecord?.(structuredClone(redacted)) } catch { /* UI 通知不能回滚或重放工具。 */ }
     })
     this.writes = write
     return write

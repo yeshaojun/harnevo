@@ -203,6 +203,8 @@ export interface LoopPorts {
 export interface LoopOptions {
   /** 基础系统指令。 */
   readonly systemPrompt: string
+  /** 可选的同会话前置已完成历史消息（仅由外层会话显式传入，不改变单 Round 边界）。 */
+  readonly initialMessages?: readonly Message[]
   /** 显式思考模式；省略表示模型默认。 */
   readonly thinking?: ThinkingMode
   /** 不允许默默放宽或重置的运行限制。 */
@@ -213,6 +215,8 @@ export interface LoopOptions {
 
 /** Loop 返回结果；completed 只表示交互结束，不表示外部任务验收通过。 */
 export interface LoopResult extends RunResult {
+  /** 本次运行分配的稳定 Round 标识，用于关联脱敏轨迹记录。 */
+  readonly roundId?: string
   /** 稳定错误细分，例如 unsupported_thinking、model_truncated、trace_failed。 */
   readonly detail?: string
   /** 所有请求均提供 usage 时才给出累计值，否则整体保持 unknown。 */

@@ -21,7 +21,7 @@ export async function runLoop(
   let usageKnown = true
   const usage = { inputTokens: 0, outputTokens: 0 }
   const result = (stopReason: LoopResult['stopReason'], detail?: string): LoopResult => ({
-    output, stopReason, detail, durationMs: Math.max(0, Math.round(performance.now() - start)),
+    roundId, output, stopReason, detail, durationMs: Math.max(0, Math.round(performance.now() - start)),
     ...(usageKnown && seq > 0 ? { usage: { ...usage } } : {}),
   })
   if (options.signal?.aborted) return result('cancelled', 'cancelled')
@@ -37,7 +37,10 @@ export async function runLoop(
   let pending: ToolCall[] = []
   let activeCall: ToolCall | undefined
   const seenCalls = new Set<string>()
-  const messages: Message[] = [{ role: 'user', content: input }]
+  const messages: Message[] = [
+    ...(options.initialMessages ? structuredClone([...options.initialMessages]) : []),
+    { role: 'user', content: input },
+  ]
   let closing: ReturnType<typeof deadline> | undefined
 
   async function emit(payload: Payload, terminal = false, signal = run.signal): Promise<void> {

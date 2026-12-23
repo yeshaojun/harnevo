@@ -1,14 +1,24 @@
 import { PassThrough } from 'node:stream'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { parseCliArgs, runCli } from './index.js'
 import { createBaselineRuntime } from '../recipes/baseline/index.js'
+import type { WorkbenchServer } from '../web/index.js'
 
-// Why: CLI 行为测试显式注入旧探针；不能因本机 .env 已填写而意外调用真实付费模型。
+// Why: CLI 行为测试显式注入旧探针与本地替身；不能因本机 .env 已填写而意外调用真实付费模型或拉起真实浏览器。
 const probeRuntime = (onLifecycleLog: (message: string) => void) => createBaselineRuntime({ onLifecycleLog })
 
 describe('cli/args', () => {
-  it('parses repl, run, leading --, help and invalid commands', () => {
-    expect(parseCliArgs([])).toEqual({ mode: 'repl' })
+  it('defaults to web mode and parses web flags, chat/repl, run, leading --, help and invalid commands', () => {
+    expect(parseCliArgs([])).toEqual({ mode: 'web', open: true })
+    expect(parseCliArgs(['web', '--port', '18739', '--no-open'])).toEqual({
+      mode: 'web',
+      port: 18739,
+      open: false,
+    })
+    expect(parseCliArgs(['-p', '8080'])).toEqual({ mode: 'web', port: 8080, open: true })
+    expect(parseCliArgs(['--port=9090', '--no-open'])).toEqual({ mode: 'web', port: 9090, open: false })
+    expect(parseCliArgs(['chat'])).toEqual({ mode: 'repl' })
+    expect(parseCliArgs(['repl'])).toEqual({ mode: 'repl' })
     expect(parseCliArgs(['run', 'ping'])).toEqual({ mode: 'run', prompt: 'ping' })
     expect(parseCliArgs(['--', 'run', 'hello', 'world'])).toEqual({
       mode: 'run',
@@ -16,11 +26,63 @@ describe('cli/args', () => {
     })
     expect(parseCliArgs(['--help'])).toEqual({ mode: 'help' })
     expect(parseCliArgs(['run', '   ']).mode).toBe('error')
+    expect(parseCliArgs(['web', '--port', '99999']).mode).toBe('error')
     expect(parseCliArgs(['unknown']).mode).toBe('error')
   })
 })
 
 describe('cli/runner', () => {
+  it('starts local web workbench by default, opens browser and shuts down cleanly on SIGINT', async () => {
+    const out: string[] = []
+    const err: string[] = []
+    let triggerSigint: (() => void) | undefined
+    const closeSpy = vi.fn(async () => {})
+    const openSpy = vi.fn(async () => true)
+    const startSpy = vi.fn(async (opts): Promise<WorkbenchServer> => {
+      expect(opts.workspaceRoot).toBe('/tmp/demo-ws')
+      expect(opts.port).toBe(18739)
+      return {
+        url: 'http://127.0.0.1:18739',
+        host: '127.0.0.1',
+        port: 18739,
+        sessionToken: 'fixture-token',
+        getState: async () => ({
+          workspaceName: 'demo-ws',
+          workspaceRoot: '/tmp/demo-ws',
+          runsDirectoryName: 'runs',
+          runtimeReady: true,
+          thinking: 'enabled',
+          activeRun: null,
+          traceCount: 0,
+        }),
+        close: closeSpy,
+      }
+    })
+
+    const running = runCli(['--port', '18739'], {
+      workspaceRoot: '/tmp/demo-ws',
+      startWorkbench: startSpy,
+      openBrowser: openSpy,
+      writeOut: line => out.push(line),
+      writeErr: line => err.push(line),
+      registerSigint: (handler) => {
+        triggerSigint = handler
+        return () => {}
+      },
+      registerSigterm: () => () => {},
+    })
+
+    await vi.waitFor(() => expect(openSpy).toHaveBeenCalledWith('http://127.0.0.1:18739'))
+    expect(out.join('\n')).toContain('http://127.0.0.1:18739')
+    expect(out.join('\n')).toContain('/tmp/demo-ws')
+    triggerSigint?.()
+
+    const exitCode = await running
+    expect(exitCode).toBe(0)
+    expect(err).toEqual([])
+    expect(closeSpy).toHaveBeenCalledTimes(1)
+  })
+
   it('executes single-shot run and cleans up Cordis runtime completely', async () => {
     const out: string[] = []
     const err: string[] = []
@@ -51,14 +113,14 @@ describe('cli/runner', () => {
     expect(err.join('\n')).toContain('缺少输入内容')
   })
 
-  it('runs interactive REPL lines and disposes cleanly on /exit', async () => {
+  it('runs interactive REPL via chat command and disposes cleanly on /exit', async () => {
     const input = new PassThrough()
     const output = new PassThrough()
     const out: string[] = []
 
     input.end('hello repl\n/exit\n')
 
-    const exitCode = await runCli([], {
+    const exitCode = await runCli(['chat'], {
       createRuntime: probeRuntime,
       input,
       output,
@@ -80,7 +142,7 @@ describe('cli/runner', () => {
 
     input.end('first\nsecond\n')
 
-    const exitCode = await runCli([], {
+    const exitCode = await runCli(['repl'], {
       createRuntime: probeRuntime,
       input,
       output,

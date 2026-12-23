@@ -1,0 +1,580 @@
+/**
+ * 本地 Web 工作台会话、单任务并发锁与 SSE 事件管理器。
+ *
+ * 职责：管理进程内聊天会话与已完成问答上下文、强制单任务执行、订阅已落盘脱敏轨迹事件并向 SSE 推送有序状态更新。
+ * 边界与依赖方向：依赖 `kernel`、`recipes/read-only` 与 `trace-store`；不依赖具体模型协议，不将原始未脱敏数据暴露给外部。
+ */
+
+import { basename, join, resolve } from 'node:path'
+import type { LoopTraceRecord, Message } from '../kernel/index.js'
+import { createReadonlyRuntime, type ReadonlyRecipeOptions, type ReadonlyRuntime } from '../recipes/read-only/index.js'
+import { listDiskTraces, readDiskTrace, summarizeTraceRecords } from './trace-store.js'
+import type {
+  ActiveRunSnapshot,
+  ChatTurn,
+  RunStage,
+  SessionDetail,
+  SessionSummary,
+  TraceRoundDetail,
+  TraceRoundSummary,
+  WorkbenchStateSnapshot,
+  WorkbenchStreamEvent,
+} from './types.js'
+
+const MAX_EVENT_HISTORY = 400
+
+interface MutableSession {
+  id: string
+  title: string
+  createdAt: string
+  updatedAt: string
+  turns: ChatTurn[]
+  /** 仅保存已成功完成的 user/assistant 问答对，用于显式传入后续同会话上下文。 */
+  contextMessages: Message[]
+  lastRoundId?: string
+}
+
+interface LiveTraceBuffer {
+  roundId: string
+  sessionId?: string
+  turnId?: string
+  fileName?: string
+  records: LoopTraceRecord[]
+}
+
+/** 会话管理器构造参数。 */
+export interface SessionManagerOptions {
+  readonly workspaceRoot?: string
+  readonly runsDirectory?: string
+  readonly createRuntime?: (options: ReadonlyRecipeOptions) => Promise<ReadonlyRuntime>
+  readonly recipeOptions?: ReadonlyRecipeOptions
+}
+
+/** 提取脱敏后的单次工具调用路径摘要（仅用于阶段 Loading 展示）。 */
+function extractToolPath(record: Extract<LoopTraceRecord, { type: 'model_response' }>): { name?: string; path?: string } {
+  const firstCall = record.response.message.toolCalls[0]
+  if (!firstCall) return {}
+  const args = firstCall.arguments as Record<string, unknown> | null
+  const path = args && typeof args.path === 'string' ? args.path : undefined
+  return { name: firstCall.name, ...(path ? { path } : {}) }
+}
+
+/** 根据首个问题生成简洁会话标题。 */
+function deriveSessionTitle(prompt: string): string {
+  const singleLine = prompt.replace(/\s+/g, ' ').trim()
+  if (!singleLine) return '未命名会话'
+  return singleLine.length > 26 ? `${singleLine.slice(0, 26)}…` : singleLine
+}
+
+/** 面向错误码的人性化中文补充建议。 */
+function formatTurnHint(stopReason: string, detail?: string): string | undefined {
+  if (detail === 'context_too_large') return '当前会话上下文已超过 128 KiB 限制，请新建会话继续提问。'
+  if (detail === 'token_budget') return '本次运行已达到 Token 预算上限，可在右侧轨迹查看已消耗用量。'
+  if (detail === 'max_steps') return '已达到最大执行步数上限，请缩小问题范围或查看轨迹详情。'
+  if (stopReason === 'cancelled') return '任务已按你的要求停止。'
+  if (stopReason === 'timeout') return '运行或模型请求超时，可在右侧轨迹定位卡住的步骤。'
+  return undefined
+}
+
+/**
+ * 进程内工作台会话管理器。
+ *
+ * Why: 所有对话状态、并发锁、SSE 补发缓冲与轨迹观察都收口在此类，
+ * 使 HTTP 层只负责鉴权与路由，且行为测试可直接覆盖无网络与含网络两层契约。
+ */
+export class WorkbenchSessionManager {
+  readonly workspaceRoot: string
+  readonly runsDirectory: string
+
+  private runtime: ReadonlyRuntime | null = null
+  private runtimeError: string | undefined
+  private readonly sessions = new Map<string, MutableSession>()
+  private readonly liveTraces = new Map<string, LiveTraceBuffer>()
+  private readonly listeners = new Set<(event: WorkbenchStreamEvent) => void>()
+  private readonly eventHistory: WorkbenchStreamEvent[] = []
+  private nextEventId = 1
+
+  private activeRun: ActiveRunSnapshot | null = null
+  private activeController: AbortController | null = null
+  private activeRunPromise: Promise<void> | null = null
+  private activeTraceFileName: string | undefined
+  private disposed = false
+
+  constructor(private readonly options: SessionManagerOptions = {}) {
+    this.workspaceRoot = resolve(options.workspaceRoot ?? process.cwd())
+    this.runsDirectory = resolve(options.runsDirectory ?? join(this.workspaceRoot, 'runs'))
+  }
+
+  /** 初始化底层只读 Runtime；配置缺失时记录可读错误但不阻止查看历史轨迹。 */
+  async initialize(): Promise<void> {
+    const factory = this.options.createRuntime ?? createReadonlyRuntime
+    try {
+      this.runtime = await factory({
+        ...this.options.recipeOptions,
+        workspaceRoot: this.workspaceRoot,
+        runsDirectory: this.runsDirectory,
+        onTracePath: (filePath) => {
+          this.activeTraceFileName = basename(filePath)
+          this.options.recipeOptions?.onTracePath?.(filePath)
+        },
+        onRedactedRecord: (record) => {
+          this.handleRedactedRecord(record)
+          this.options.recipeOptions?.onRedactedRecord?.(record)
+        },
+      })
+      this.runtimeError = undefined
+    } catch (error) {
+      this.runtime = null
+      this.runtimeError = error instanceof Error ? error.message : '运行时初始化失败，请检查工作区 .env 配置。'
+    }
+    // 启动时默认创建一个干净的初始会话，打开页面即可直接开始对话。
+    if (this.sessions.size === 0) {
+      this.createSession()
+    }
+  }
+
+  /** 读取当前工作台状态快照。 */
+  async getState(): Promise<WorkbenchStateSnapshot> {
+    const traces = await this.listTraces()
+    return {
+      workspaceName: basename(this.workspaceRoot) || this.workspaceRoot,
+      workspaceRoot: this.workspaceRoot,
+      runsDirectoryName: basename(this.runsDirectory),
+      runtimeReady: Boolean(this.runtime && !this.disposed),
+      ...(this.runtimeError ? { runtimeError: this.runtimeError } : {}),
+      ...(this.runtime?.thinking ? { thinking: this.runtime.thinking } : {}),
+      ...(this.runtime?.budget ? { budget: this.runtime.budget } : {}),
+      activeRun: this.activeRun ? { ...this.activeRun } : null,
+      traceCount: traces.length,
+    }
+  }
+
+  /** 新建一个空白会话。 */
+  createSession(title?: string): SessionDetail {
+    const now = new Date().toISOString()
+    const session: MutableSession = {
+      id: crypto.randomUUID(),
+      title: title?.trim() || '新对话',
+      createdAt: now,
+      updatedAt: now,
+      turns: [],
+      contextMessages: [],
+    }
+    this.sessions.set(session.id, session)
+    return this.toSessionDetail(session)
+  }
+
+  /** 列出全部进程内会话（按最近更新时间倒序）。 */
+  listSessions(): SessionSummary[] {
+    return [...this.sessions.values()]
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(session => this.toSessionSummary(session))
+  }
+
+  /** 读取指定会话详情。 */
+  getSession(sessionId: string): SessionDetail | null {
+    const session = this.sessions.get(sessionId)
+    return session ? this.toSessionDetail(session) : null
+  }
+
+  /** 订阅实时脱敏事件流，可选提供 lastEventId 按序补发断线期间遗漏事件（不重跑任何任务）。 */
+  subscribe(
+    listener: (event: WorkbenchStreamEvent) => void,
+    lastEventId?: number,
+  ): () => void {
+    if (typeof lastEventId === 'number' && Number.isSafeInteger(lastEventId) && lastEventId >= 0) {
+      for (const event of this.eventHistory) {
+        if (event.id > lastEventId) {
+          listener(event)
+        }
+      }
+    }
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  /**
+   * 在指定会话中提交一条新问题并异步启动运行。
+   * 强制单任务并发锁：已有任务运行时拒绝并返回冲突错误。
+   */
+  submitPrompt(sessionId: string, rawInput: string): {
+    ok: true
+    turn: ChatTurn
+    activeRun: ActiveRunSnapshot
+  } | {
+    ok: false
+    statusCode: number
+    code: string
+    message: string
+  } {
+    if (this.disposed) {
+      return { ok: false, statusCode: 503, code: 'server_closing', message: '服务正在关闭，无法发起新任务。' }
+    }
+    if (!this.runtime) {
+      return {
+        ok: false,
+        statusCode: 503,
+        code: 'runtime_unavailable',
+        message: this.runtimeError ?? '模型运行时未就绪，请检查工作区 .env 配置后重启服务。',
+      }
+    }
+    const session = this.sessions.get(sessionId)
+    if (!session) {
+      return { ok: false, statusCode: 404, code: 'session_not_found', message: '目标会话不存在，请新建会话后重试。' }
+    }
+    const input = rawInput.trim()
+    if (!input) {
+      return { ok: false, statusCode: 400, code: 'empty_input', message: '请输入问题后再发送。' }
+    }
+    if (this.activeRun || this.activeController) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'run_in_progress',
+        message: '当前已有任务正在执行，请等待完成或先点击停止。',
+      }
+    }
+
+    const now = new Date().toISOString()
+    if (session.turns.length === 0 && session.title === '新对话') {
+      session.title = deriveSessionTitle(input)
+    }
+    session.updatedAt = now
+
+    const turn: ChatTurn = {
+      id: crypto.randomUUID(),
+      sessionId: session.id,
+      input,
+      output: '',
+      status: 'running',
+      includedInContext: false,
+      startedAt: now,
+    }
+    session.turns.push(turn)
+
+    const controller = new AbortController()
+    this.activeController = controller
+    this.activeTraceFileName = undefined
+    const activeRun: ActiveRunSnapshot = {
+      sessionId: session.id,
+      turnId: turn.id,
+      stage: 'preparing',
+      stageLabel: '正在组装上下文与初始化运行…',
+      stepCount: 0,
+      startedAt: now,
+      stopping: false,
+    }
+    this.activeRun = activeRun
+
+    this.publish({
+      type: 'run_started',
+      sessionId: session.id,
+      turn: { ...turn },
+      activeRun: { ...activeRun },
+    })
+
+    // 显式快照当前会话的已完成历史消息，避免并发修改。
+    const priorMessages = structuredClone(session.contextMessages)
+    const runtime = this.runtime
+
+    this.activeRunPromise = (async () => {
+      try {
+        const result = await runtime.runWithHistory(input, {
+          signal: controller.signal,
+          initialMessages: priorMessages,
+        })
+        const finishedAt = new Date().toISOString()
+        const succeeded = result.stopReason === 'completed' && result.output.trim().length > 0
+        const finalStatus: ChatTurn['status'] = succeeded
+          ? 'completed'
+          : result.stopReason === 'cancelled'
+            ? 'stopped'
+            : 'error'
+        const hint = !succeeded ? formatTurnHint(result.stopReason, result.detail) : undefined
+
+        const updatedTurn: ChatTurn = {
+          ...turn,
+          output: result.output || hint || '',
+          status: finalStatus,
+          ...(result.roundId ? { roundId: result.roundId } : this.activeRun?.roundId ? { roundId: this.activeRun.roundId } : {}),
+          stopReason: result.stopReason,
+          ...(result.detail ? { detail: result.detail } : {}),
+          durationMs: result.durationMs,
+          ...(result.usage ? { usage: result.usage } : {}),
+          includedInContext: succeeded,
+          finishedAt,
+        }
+
+        const idx = session.turns.findIndex(item => item.id === turn.id)
+        if (idx >= 0) session.turns[idx] = updatedTurn
+        session.updatedAt = finishedAt
+        if (updatedTurn.roundId) session.lastRoundId = updatedTurn.roundId
+
+        // Why: 仅成功完成的问答进入后续多轮上下文；失败/取消轮次保留在 UI 与轨迹中，不污染下一轮模型输入。
+        if (succeeded) {
+          session.contextMessages.push(
+            { role: 'user', content: input },
+            { role: 'assistant', content: result.output, toolCalls: [] },
+          )
+        }
+
+        const live = updatedTurn.roundId ? this.liveTraces.get(updatedTurn.roundId) : undefined
+        const summary = live ? this.summarizeLive(live) : undefined
+
+        this.activeRun = null
+        this.activeController = null
+
+        this.publish({
+          type: 'run_finished',
+          sessionId: session.id,
+          turn: { ...updatedTurn },
+          ...(summary ? { summary } : {}),
+          activeRun: null,
+        })
+      } catch (error) {
+        const finishedAt = new Date().toISOString()
+        const message = error instanceof Error ? error.message : '执行过程中出现未知错误。'
+        const updatedTurn: ChatTurn = {
+          ...turn,
+          output: message,
+          status: 'error',
+          ...(this.activeRun?.roundId ? { roundId: this.activeRun.roundId } : {}),
+          stopReason: 'error',
+          detail: 'internal_error',
+          finishedAt,
+        }
+        const idx = session.turns.findIndex(item => item.id === turn.id)
+        if (idx >= 0) session.turns[idx] = updatedTurn
+        session.updatedAt = finishedAt
+        this.activeRun = null
+        this.activeController = null
+
+        this.publish({
+          type: 'run_finished',
+          sessionId: session.id,
+          turn: { ...updatedTurn },
+          activeRun: null,
+        })
+      } finally {
+        this.activeRunPromise = null
+      }
+    })()
+
+    return { ok: true, turn: { ...turn }, activeRun: { ...activeRun } }
+  }
+
+  /** 请求停止当前正在执行的任务（幂等）。 */
+  stopActiveRun(): { stopped: boolean; activeRun: ActiveRunSnapshot | null } {
+    if (!this.activeRun || !this.activeController) {
+      return { stopped: false, activeRun: null }
+    }
+    this.activeRun = {
+      ...this.activeRun,
+      stage: 'stopping',
+      stageLabel: '正在取消模型/工具请求并结算轨迹…',
+      stopping: true,
+    }
+    this.publish({
+      type: 'run_stage',
+      activeRun: { ...this.activeRun },
+    })
+    this.activeController.abort()
+    return { stopped: true, activeRun: { ...this.activeRun } }
+  }
+
+  /** 列出全部可查看轨迹（合并当前进程 live 轨迹与磁盘历史 runs/*.jsonl）。 */
+  async listTraces(): Promise<TraceRoundSummary[]> {
+    const diskSummaries = await listDiskTraces(this.runsDirectory)
+    const merged = new Map<string, TraceRoundSummary>()
+    for (const item of diskSummaries) {
+      merged.set(item.roundId, item)
+    }
+    for (const live of this.liveTraces.values()) {
+      merged.set(live.roundId, this.summarizeLive(live))
+    }
+    return [...merged.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+  }
+
+  /** 读取单条 Round 的完整脱敏轨迹详情（优先读内存最新实时缓冲，回退磁盘只读文件）。 */
+  async getTrace(roundId: string): Promise<TraceRoundDetail | null> {
+    const live = this.liveTraces.get(roundId)
+    if (live) {
+      return {
+        summary: this.summarizeLive(live),
+        records: structuredClone(live.records),
+      }
+    }
+    return readDiskTrace(this.runsDirectory, roundId)
+  }
+
+  /** 安全销毁：先取消在途运行并等待轨迹排空，再关闭底层 Cordis Runtime。 */
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.activeController) {
+      this.activeController.abort()
+    }
+    if (this.activeRunPromise) {
+      await this.activeRunPromise.catch(() => {})
+    }
+    if (this.runtime) {
+      await this.runtime.dispose()
+      this.runtime = null
+    }
+    this.listeners.clear()
+  }
+
+  /** 处理来自 JsonlTrace 的已落盘、已脱敏轨迹事件并实时推进阶段展示。 */
+  private handleRedactedRecord(record: LoopTraceRecord): void {
+    let buffer = this.liveTraces.get(record.roundId)
+    if (!buffer) {
+      buffer = {
+        roundId: record.roundId,
+        sessionId: this.activeRun?.sessionId,
+        turnId: this.activeRun?.turnId,
+        fileName: this.activeTraceFileName,
+        records: [],
+      }
+      this.liveTraces.set(record.roundId, buffer)
+    } else if (!buffer.fileName && this.activeTraceFileName) {
+      buffer.fileName = this.activeTraceFileName
+    }
+    buffer.records.push(structuredClone(record))
+
+    if (this.activeRun) {
+      const next: ActiveRunSnapshot = {
+        ...this.activeRun,
+        roundId: record.roundId,
+      }
+      const session = this.sessions.get(next.sessionId)
+      if (session) {
+        const turn = session.turns.find(item => item.id === next.turnId)
+        if (turn && !turn.roundId) {
+          const idx = session.turns.indexOf(turn)
+          session.turns[idx] = { ...turn, roundId: record.roundId }
+          session.lastRoundId = record.roundId
+        }
+      }
+
+      if (!next.stopping) {
+        const update = this.deriveStageFromRecord(next, record)
+        this.activeRun = update
+      } else {
+        this.activeRun = next
+      }
+    }
+
+    const summary = this.summarizeLive(buffer)
+    this.publish({
+      type: 'trace_record',
+      ...(buffer.sessionId ? { sessionId: buffer.sessionId } : {}),
+      ...(buffer.turnId ? { turnId: buffer.turnId } : {}),
+      roundId: record.roundId,
+      record: structuredClone(record),
+      summary,
+      activeRun: this.activeRun ? { ...this.activeRun } : null,
+    })
+  }
+
+  private deriveStageFromRecord(current: ActiveRunSnapshot, record: LoopTraceRecord): ActiveRunSnapshot {
+    if (record.type === 'round_started') {
+      return { ...current, stage: 'preparing', stageLabel: '已建立 Round，正在准备模型请求…' }
+    }
+    if (record.type === 'model_request') {
+      const stepCount = current.stepCount + 1
+      return {
+        ...current,
+        stepCount,
+        stage: 'model_request',
+        stageLabel: `第 ${stepCount} 步 · 模型推理中${this.runtime?.thinking === 'enabled' ? '（已启用原生思考）' : ''}…`,
+        activeToolName: undefined,
+        activeToolPath: undefined,
+      }
+    }
+    if (record.type === 'model_response') {
+      if (record.response.message.toolCalls.length > 0) {
+        const toolInfo = extractToolPath(record)
+        return {
+          ...current,
+          stage: 'tool_executing',
+          stageLabel: toolInfo.path
+            ? `正在执行 ${toolInfo.name ?? '工具'} · ${toolInfo.path}`
+            : `正在执行工具 ${toolInfo.name ?? ''}…`,
+          ...(toolInfo.name ? { activeToolName: toolInfo.name } : {}),
+          ...(toolInfo.path ? { activeToolPath: toolInfo.path } : {}),
+        }
+      }
+      return {
+        ...current,
+        stage: 'finalizing',
+        stageLabel: '正在整理最终回答并收尾轨迹…',
+        activeToolName: undefined,
+        activeToolPath: undefined,
+      }
+    }
+    if (record.type === 'tool_result') {
+      const stage: RunStage = 'model_request'
+      return {
+        ...current,
+        stage,
+        stageLabel: `工具返回 (${record.result.status})，正在组织下一步推理…`,
+      }
+    }
+    return current
+  }
+
+  private summarizeLive(buffer: LiveTraceBuffer): TraceRoundSummary {
+    return summarizeTraceRecords(buffer.roundId, buffer.records, {
+      source: 'live',
+      sessionId: buffer.sessionId,
+      turnId: buffer.turnId,
+      fileName: buffer.fileName,
+    })
+  }
+
+  private publish(
+    payload:
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'run_started' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'run_stage' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'trace_record' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'run_finished' }>, 'id' | 'at'>,
+  ): void {
+    const event = {
+      ...payload,
+      id: this.nextEventId++,
+      at: new Date().toISOString(),
+    } as WorkbenchStreamEvent
+    this.eventHistory.push(event)
+    if (this.eventHistory.length > MAX_EVENT_HISTORY) {
+      this.eventHistory.splice(0, this.eventHistory.length - MAX_EVENT_HISTORY)
+    }
+    for (const listener of this.listeners) {
+      try {
+        listener(event)
+      } catch {
+        // 单个客户端断开或异常不能影响其他订阅者与主执行循环。
+      }
+    }
+  }
+
+  private toSessionSummary(session: MutableSession): SessionSummary {
+    return {
+      id: session.id,
+      title: session.title,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      turnCount: session.turns.length,
+      contextTurnCount: Math.floor(session.contextMessages.length / 2),
+      ...(session.lastRoundId ? { lastRoundId: session.lastRoundId } : {}),
+    }
+  }
+
+  private toSessionDetail(session: MutableSession): SessionDetail {
+    return {
+      ...this.toSessionSummary(session),
+      turns: session.turns.map(turn => ({ ...turn })),
+    }
+  }
+}

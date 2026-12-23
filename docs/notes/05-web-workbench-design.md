@@ -1,10 +1,16 @@
 # 05 · 本地聊天与轨迹工作台
 
-- 状态：`[理论参考]`，微设计卡 #003，待 Design Gate 确认；非已实现能力。
-- 基线：最小只读 Loop、原生思考和 JSONL 已验证；目前无 Web、全局命令与跨轮会话。
-- 决策来源：[会话记录](../../.changes/session-notes/2026-12-23-web-workbench.md)。以下具体取舍均为 AI 提案。
+- 状态：`[已实现]`（首版端到端闭环已完成本地单测、构建、全局 CLI 链接与浏览器页面校验；真实模型多轮对话待用户在本地工作台实测）。
+- 基线：最小只读 Loop、原生思考和 JSONL 已验证；现已接入本地 Web 工作台、全局 `harnevo` 命令与同会话内存连续追问。
+- 决策来源：[会话记录](../../.changes/session-notes/2026-12-23-web-workbench.md)（2026-12-23 用户确认 1A / 2A / 3A 全部推荐方案）。
 
-## 微设计卡（审阅范围）
+## 实装模块与入口
+
+- 内核与安全轨迹出口：[src/kernel/loop-types.ts](../../src/kernel/loop-types.ts)、[src/kernel/loop.ts](../../src/kernel/loop.ts)（增加可选 `initialMessages` 与 `roundId`）、[src/plugins/trace-jsonl/index.ts](../../src/plugins/trace-jsonl/index.ts)（`onRecord` 统一改为落盘成功后派发同一份已脱敏记录）、[src/recipes/read-only/index.ts](../../src/recipes/read-only/index.ts)（暴露 `ReadonlyRuntime.runWithHistory` 与 `onRedactedRecord`）。
+- 本地 Web 工作台：[src/web/index.ts](../../src/web/index.ts)、[src/web/server.ts](../../src/web/server.ts)（Node 原生 HTTP + SSE，仅绑定回环地址，同源与 `X-Harnevo-Token` 写鉴权）、[src/web/session-manager.ts](../../src/web/session-manager.ts)（单任务锁、同会话成功问答上下文、SSE 断线补发）、[src/web/trace-store.ts](../../src/web/trace-store.ts)（只读扫描 `runs/*.jsonl`，容忍截断/未结束日志）、[src/web/ui/](../../src/web/ui/html.ts)（Observatory Atelier 双主题工作台与安全 Markdown 渲染器）。
+- 全局 CLI 入口：[src/cli/args.ts](../../src/cli/args.ts)、[src/cli/runner.ts](../../src/cli/runner.ts)、[src/cli/index.ts](../../src/cli/index.ts)、[package.json](../../package.json)（`bin.harnevo` 指向 `dist/cli/index.js`，已通过软链注册至 `/opt/homebrew/bin/harnevo`）。
+
+## 微设计卡（已确认基线）
 
 **问题与边界**：让使用者从工作目录启动 Harnevo，在网页提问、等待、停止并查看真实执行轨迹。复用现有模型、只读工具、预算与结束策略，不增加任务规划、模型路由、写工具、自动恢复或 Token 流式输出。
 

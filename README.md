@@ -14,9 +14,9 @@ Harnevo 的名字取自 **Harness + Evolution**。这个项目从一个清晰、
 
 ## 当前状态
 
-**阶段 1 最小闭环已跑通。** 基于 **TypeScript + Cordis + Vitest**，支持上下文组装、当前网关的 Chat Completions 模型与原生思考、工作区只读 `read_file`、明确结束原因、预算/超时/取消，以及脱敏 JSONL 轨迹。已用真实模型验证“输入 → 工具请求 → 文件读取 → 结果回传 → 最终回答”。
+**阶段 1 最小闭环与本地 Web 聊天/轨迹工作台已落地。** 基于 **TypeScript + Cordis + Vitest**，支持上下文组装、当前网关的 Chat Completions 模型与原生思考、工作区只读 `read_file`、明确结束原因、预算/超时/取消、脱敏 JSONL 轨迹，以及零外部框架的本地 Web 聊天与白盒轨迹工作台（支持同会话连续追问、实时阶段 Loading/停止、历史轨迹可视化与全局 `harnevo` 命令）。
 
-当前为非流式、每次输入独立运行；显式规划、路由、循环模式探测、会话恢复和轨迹页面仍未实现。实现与验证边界见 [最小闭环笔记](docs/notes/04-minimal-loop.md)。
+当前为非 Token 逐字流式（提供实时执行阶段 Loading）；显式规划、路由、循环模式探测与跨重启会话恢复仍未实现。实现边界见 [最小闭环笔记](docs/notes/04-minimal-loop.md) 与 [本地工作台笔记](docs/notes/05-web-workbench-design.md)。
 
 快速运行（Node >= 22；使用与当前锁文件兼容的 pnpm 8）：
 
@@ -24,9 +24,17 @@ Harnevo 的名字取自 **Harness + Evolution**。这个项目从一个清晰、
 corepack pnpm@8.15.9 install --frozen-lockfile --ignore-scripts
 corepack pnpm@8.15.9 typecheck
 corepack pnpm@8.15.9 test
-# 按贡献指南填写工作区 .env 后运行：
-corepack pnpm@8.15.9 dev -- run "请先读取 README.md，再解释 Harnevo 的名称含义。"
+corepack pnpm@8.15.9 build
+
+# 链接全局命令后，在任意含 .env 的工作目录直接启动本地网页工作台：
+harnevo                       # 默认启动本地网页并自动打开浏览器（支持 --port <端口> / --no-open）
+harnevo chat                  # 进入终端交互式 REPL 模式
+harnevo run "请先读取 README.md，再解释 Harnevo 的名称含义。"
+
+# 或在仓库内直接通过 tsx 运行：
 corepack pnpm@8.15.9 dev
+corepack pnpm@8.15.9 dev -- chat
+corepack pnpm@8.15.9 dev -- run "请先读取 README.md，再解释 Harnevo 的名称含义。"
 ```
 
 配置说明见 [贡献指南](CONTRIBUTING.md#本地模型配置)。CLI 会显示进度与 `runs/*.jsonl` 路径。真实运行会消耗模型用量；自动测试注入模型替身，不访问本机密钥或真实服务。
