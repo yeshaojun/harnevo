@@ -11,6 +11,8 @@ import { realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 const IGNORED_SEGMENTS = new Set(['node_modules', 'runs', 'logs', 'work'])
+/** 搜索/列举类工具默认剪枝的构建与缓存目录（不阻止显式路径读取，避免编译产物刷爆上下文）。 */
+const SEARCH_IGNORED_SEGMENTS = new Set(['dist', 'build', 'coverage', 'out', 'target', '__pycache__'])
 const SENSITIVE_FILE_PATTERN =
   /(?:^|[\\/])(?:credentials?|secrets?|id_rsa|id_ed25519)(?:[./\\]|$)|\.(?:pem|key|p12|pfx|log)$/i
 
@@ -30,6 +32,16 @@ export function resolveWorkspaceRoot(workspaceRoot: string): string {
  */
 export function isBlockedDirectoryName(segment: string): boolean {
   return segment.startsWith('.') || IGNORED_SEGMENTS.has(segment)
+}
+
+/**
+ * 判断目录名是否属于搜索工具默认跳过的高噪音构建/缓存产物目录（如 `dist` / `build` / `coverage`）。
+ *
+ * Why: 实测轨迹显示 `dist/` 下海量编译产物会撑爆 `glob` 截断线并在多轮中反复消耗数千 Token；
+ * 将其与安全禁区分离，既默认剪枝保护上下文，又不影响显式指定 `dir: "dist"` 或 `read_file` 查看。
+ */
+export function isSearchIgnoredDirectoryName(segment: string): boolean {
+  return SEARCH_IGNORED_SEGMENTS.has(segment)
 }
 
 /** 判断绝对路径（词法或物理）是否落在允许访问的工作区安全范围内。 */

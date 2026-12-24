@@ -17,8 +17,10 @@ describe('plugins/tool-grep', () => {
   beforeEach(async () => {
     rootDir = await mkdtemp(join(tmpdir(), 'harnevo-grep-'))
     await mkdir(join(rootDir, 'src'), { recursive: true })
+    await mkdir(join(rootDir, 'dist'), { recursive: true })
     await writeFile(join(rootDir, 'README.md'), 'Harnevo Agent Harness\nsecret=sk-grep-hidden-token-999\n')
     await writeFile(join(rootDir, 'src', 'app.ts'), 'export function runLoop() {\n  return "HARNEVO_READY"\n}\n')
+    await writeFile(join(rootDir, 'dist', 'app.js'), 'HARNEVO_READY compiled artifact\n')
     await writeFile(join(rootDir, '.env'), 'HARNEVO_READY=from-env\n')
     await writeFile(join(rootDir, 'binary.dat'), Buffer.from([0x48, 0x41, 0x00, 0x52]))
   })
@@ -37,9 +39,9 @@ describe('plugins/tool-grep', () => {
     try {
       expect(registry.isConcurrencySafe({ id: 'q0', name: 'grep', arguments: { pattern: 'runLoop' } })).toBe(true)
 
-      // 字面不区分大小写检索，跳过 .env
+      // 字面不区分大小写检索，跳过 .env 与默认构建产物 dist/，且 path: "" 归一化为根目录
       const lit = await registry.execute(
-        { id: 'q1', name: 'grep', arguments: { pattern: 'harnevo', caseSensitive: false } },
+        { id: 'q1', name: 'grep', arguments: { pattern: 'harnevo', path: '', caseSensitive: false } },
         new AbortController().signal,
         4096,
       )
@@ -47,6 +49,7 @@ describe('plugins/tool-grep', () => {
       expect(lit.output).toContain('README.md:1: Harnevo Agent Harness')
       expect(lit.output).toContain('src/app.ts:2:   return "HARNEVO_READY"')
       expect(lit.output).not.toContain('.env')
+      expect(lit.output).not.toContain('dist/app.js')
 
       // glob 过滤只看 *.ts + 正则模式
       const reg = await registry.execute(

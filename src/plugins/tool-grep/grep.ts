@@ -14,6 +14,7 @@ import { compileGlobMatcher } from '../tool-glob/index.js'
 import {
   isBlockedDirectoryName,
   isPermittedWorkspacePath,
+  isSearchIgnoredDirectoryName,
   resolveExistingWorkspacePath,
   resolveWorkspaceRoot,
   toPosixRelative,
@@ -63,10 +64,11 @@ function validateGrepArgs(rawArgs: unknown): ToolValidationResult<GrepArgs> {
 
   let targetPath = '.'
   if (args.path !== undefined) {
-    if (typeof args.path !== 'string' || !args.path.trim() || args.path.length > 512 || args.path.includes('\0')) {
+    if (typeof args.path !== 'string' || args.path.length > 512 || args.path.includes('\0')) {
       return { ok: false, code: 'invalid_arguments', message: 'path 必须为合法相对路径' }
     }
-    targetPath = args.path.trim()
+    const trimmed = args.path.trim()
+    targetPath = trimmed === '' ? '.' : trimmed
   }
 
   let globFilter: string | undefined
@@ -223,6 +225,7 @@ export function createGrepTool(options: GrepToolOptions): ToolSpec<GrepArgs> {
           context.signal.throwIfAborted()
           if (truncated) return
           if (entry.isSymbolicLink() || isBlockedDirectoryName(entry.name)) continue
+          if (entry.isDirectory() && isSearchIgnoredDirectoryName(entry.name)) continue
           const full = join(dirAbs, entry.name)
           if (!isPermittedWorkspacePath(root, full, false)) continue
           if (entry.isDirectory()) {

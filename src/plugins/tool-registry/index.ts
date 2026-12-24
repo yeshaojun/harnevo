@@ -10,6 +10,7 @@ export {
   isBlockedDirectoryName,
   isPermittedWorkspacePath,
   isSafeRelativeInput,
+  isSearchIgnoredDirectoryName,
   resolveExistingWorkspacePath,
   resolveWorkspaceRoot,
   resolveWritableWorkspacePath,

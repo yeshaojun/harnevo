@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import {
   isBlockedDirectoryName,
   isPermittedWorkspacePath,
+  isSearchIgnoredDirectoryName,
   resolveExistingWorkspacePath,
   resolveWorkspaceRoot,
   toPosixRelative,
@@ -110,10 +111,12 @@ function validateGlobArgs(rawArgs: unknown): ToolValidationResult<GlobArgs> {
 
   let dir = '.'
   if (args.dir !== undefined) {
-    if (typeof args.dir !== 'string' || !args.dir.trim() || args.dir.length > 512 || args.dir.includes('\0')) {
+    if (typeof args.dir !== 'string' || args.dir.length > 512 || args.dir.includes('\0')) {
       return { ok: false, code: 'invalid_arguments', message: 'dir 必须为合法相对目录路径' }
     }
-    dir = args.dir.trim()
+    const trimmed = args.dir.trim()
+    // Why: 模型经常传 dir: "" 表示工作区根目录，宽容归一化为 "." 避免白白浪费一轮重试。
+    dir = trimmed === '' ? '.' : trimmed
   }
 
   let limit = DEFAULT_LIMIT
@@ -190,8 +193,9 @@ export function createGlobTool(options: GlobToolOptions): ToolSpec<GlobArgs> {
           }
           visited += 1
 
-          // 剪枝：跳过隐藏/忽略目录以及所有符号链接（防止循环或越界逃逸）
+          // 剪枝：跳过隐藏/忽略目录、常见构建产物目录（dist/build/coverage）以及符号链接
           if (entry.isSymbolicLink() || isBlockedDirectoryName(entry.name)) continue
+          if (entry.isDirectory() && isSearchIgnoredDirectoryName(entry.name)) continue
 
           const fullAbs = join(currentAbs, entry.name)
           if (!isPermittedWorkspacePath(root, fullAbs, false)) continue

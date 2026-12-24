@@ -16,12 +16,14 @@ describe('plugins/tool-glob', () => {
   beforeEach(async () => {
     rootDir = await mkdtemp(join(tmpdir(), 'harnevo-glob-'))
     await mkdir(join(rootDir, 'src', 'utils'), { recursive: true })
+    await mkdir(join(rootDir, 'dist', 'cli'), { recursive: true })
     await mkdir(join(rootDir, 'node_modules', 'pkg'), { recursive: true })
     await mkdir(join(rootDir, '.git'), { recursive: true })
     await mkdir(join(rootDir, 'runs'), { recursive: true })
     await writeFile(join(rootDir, 'README.md'), 'doc')
     await writeFile(join(rootDir, 'src', 'index.ts'), 'export {}')
     await writeFile(join(rootDir, 'src', 'utils', 'helper.ts'), 'export {}')
+    await writeFile(join(rootDir, 'dist', 'cli', 'index.js'), 'compiled')
     await writeFile(join(rootDir, 'src', 'secret.pem'), 'private')
     await writeFile(join(rootDir, 'node_modules', 'pkg', 'dep.ts'), 'ignore')
     await writeFile(join(rootDir, '.git', 'HEAD'), 'ignore')
@@ -53,6 +55,12 @@ describe('plugins/tool-glob', () => {
       // 支持 {ts,md} 备选扩展，且绝不泄露 .pem / .git / node_modules / runs / 符号链接
       const allRes = await registry.execute({ id: 'g2', name: 'glob', arguments: { pattern: '**/*.{ts,md,pem}' } }, new AbortController().signal, 4096)
       expect(allRes.output.split('\n')).toEqual(['README.md', 'src/index.ts', 'src/utils/helper.ts'])
+
+      // 回归：glob("**/*") 默认跳过 dist/ 构建产物，且 dir: "" 归一化为根目录
+      const allFiles = await registry.execute({ id: 'g2b', name: 'glob', arguments: { pattern: '**/*', dir: '' } }, new AbortController().signal, 4096)
+      expect(allFiles.status).toBe('success')
+      expect(allFiles.output).not.toContain('dist/cli/index.js')
+      expect(allFiles.output.split('\n')).toEqual(['README.md', 'src/index.ts', 'src/utils/helper.ts'])
 
       // 支持 dir 子目录与 limit 截断
       const limited = await registry.execute({ id: 'g3', name: 'glob', arguments: { pattern: '**/*.ts', dir: 'src', limit: 1 } }, new AbortController().signal, 4096)

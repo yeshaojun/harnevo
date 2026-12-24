@@ -28,8 +28,8 @@ export function formatCliUsage(): string {
     '  harnevo --help                显示此帮助信息',
     '',
     '运行模式 (--mode / -m):',
-    '  read-only (默认)              只读探索工具（read_file / glob / grep），零磁盘写入',
-    '  coding                        编码模式（read_file / glob / grep / write_file / edit_file / bash + 高危拦截）',
+    '  read-only (默认)              只读探索工具（read_file / list_dir / glob / grep），零磁盘写入',
+    '  coding                        编码模式（read_file / list_dir / glob / grep / write_file / edit_file / bash + 高危拦截）',
   ].join('\n')
 }
 

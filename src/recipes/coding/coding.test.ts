@@ -67,7 +67,7 @@ describe('recipes/coding · 6 core tools + safety middleware loop', () => {
       }
       if (step === 1) {
         const names = body.tools.map(t => t.function.name)
-        expect(names).toEqual(['read_file', 'glob', 'grep', 'write_file', 'edit_file', 'bash'])
+        expect(names).toEqual(['read_file', 'list_dir', 'glob', 'grep', 'write_file', 'edit_file', 'bash'])
         return toolCallResponse('t1', 'glob', { pattern: '*.mjs' })
       }
       const lastTool = body.messages.at(-1)?.content ?? ''
@@ -108,7 +108,7 @@ describe('recipes/coding · 6 core tools + safety middleware loop', () => {
     runtimes.push(app)
 
     expect(app.mode).toBe('coding')
-    expect(app.toolNames).toEqual(['read_file', 'glob', 'grep', 'write_file', 'edit_file', 'bash'])
+    expect(app.toolNames).toEqual(['read_file', 'list_dir', 'glob', 'grep', 'write_file', 'edit_file', 'bash'])
 
     const result = await app.run('修复 calc.mjs 里的 double 函数并验证')
     expect(result.stopReason).toBe('completed')
