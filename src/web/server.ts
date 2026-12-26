@@ -10,6 +10,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { basename, resolve } from 'node:path'
+import { normalizePermissionMode, type ApprovalDecision } from '../plugins/permission/index.js'
 import { WorkbenchSessionManager } from './session-manager.js'
 import type { WorkbenchServer, WorkbenchServerOptions } from './types.js'
 import { workbenchClientScript } from './ui/client.js'
@@ -103,6 +104,8 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
 
   const manager = new WorkbenchSessionManager({
     mode: options.mode,
+    permissionMode: options.permissionMode,
+    contextStrategy: options.contextStrategy,
     workspaceRoot,
     runsDirectory: options.runsDirectory,
     createRuntime: options.createRuntime,
@@ -230,13 +233,117 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
         return
       }
 
+      if (method === 'POST' && pathname === '/api/permission') {
+        const body = await readJsonBody(req)
+        const raw = typeof body.permissionMode === 'string'
+          ? body.permissionMode
+          : typeof body.mode === 'string'
+            ? body.mode
+            : ''
+        const normalized = normalizePermissionMode(raw)
+        if (!normalized) {
+          sendJson(res, 400, {
+            code: 'invalid_permission_mode',
+            message: '无效的权限模式，仅支持 ask、auto-edit 或 full-auto。',
+          })
+          return
+        }
+        const outcome = manager.setPermissionMode(normalized)
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/permission/grants/clear') {
+        sendJson(res, 200, manager.clearSessionGrants())
+        return
+      }
+
       if (method === 'GET' && pathname === '/api/traces') {
         const traces = await manager.listTraces()
         sendJson(res, 200, { traces })
         return
       }
 
+      if (method === 'GET' && pathname === '/api/evals') {
+        const evals = await manager.listEvals()
+        sendJson(res, 200, { evals })
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/evals/compare') {
+        const baseline = requestUrl.searchParams.get('baseline') ?? ''
+        const candidate = requestUrl.searchParams.get('candidate') ?? ''
+        if (!baseline || !candidate) {
+          sendJson(res, 400, { code: 'invalid_compare_params', message: '请同时提供 baseline 与 candidate 运行 ID。' })
+          return
+        }
+        const comparison = await manager.compareEvals(baseline, candidate)
+        if (!comparison) {
+          sendJson(res, 404, { code: 'eval_run_not_found', message: '未找到指定的基线或候选评测记录。' })
+          return
+        }
+        sendJson(res, 200, comparison)
+        return
+      }
+
       const segments = parsePathSegments(pathname)
+
+      if (
+        method === 'POST' &&
+        segments.length === 4 &&
+        segments[0] === 'api' &&
+        segments[1] === 'approvals' &&
+        segments[3] === 'resolve'
+      ) {
+        const body = await readJsonBody(req)
+        const decision = body.decision
+        if (decision !== 'allow_once' && decision !== 'allow_session' && decision !== 'deny') {
+          sendJson(res, 400, {
+            code: 'invalid_approval_decision',
+            message: 'decision 必须为 allow_once、allow_session 或 deny。',
+          })
+          return
+        }
+        const reason = typeof body.reason === 'string' ? body.reason : undefined
+        const outcome = manager.resolveApproval(segments[2]!, decision as ApprovalDecision, reason)
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
+        return
+      }
+
+      if (method === 'GET' && segments.length === 3 && segments[0] === 'api' && segments[1] === 'evals') {
+        const detail = await manager.getEvalRun(segments[2]!)
+        if (!detail) {
+          sendJson(res, 404, { code: 'eval_run_not_found', message: '未找到指定评测记录。' })
+          return
+        }
+        sendJson(res, 200, detail)
+        return
+      }
+
+      if (
+        method === 'GET' &&
+        segments.length === 6 &&
+        segments[0] === 'api' &&
+        segments[1] === 'evals' &&
+        segments[3] === 'trials' &&
+        segments[5] === 'trace'
+      ) {
+        const trace = await manager.getEvalTrialTrace(segments[2]!, segments[4]!)
+        if (!trace) {
+          sendJson(res, 404, { code: 'eval_trace_not_found', message: '未找到该评测 Trial 的脱敏轨迹。' })
+          return
+        }
+        sendJson(res, 200, trace)
+        return
+      }
 
       if (method === 'GET' && segments.length === 3 && segments[0] === 'api' && segments[1] === 'sessions') {
         const session = manager.getSession(segments[2]!)
@@ -245,6 +352,54 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
           return
         }
         sendJson(res, 200, session)
+        return
+      }
+
+      if (method === 'DELETE' && segments.length === 3 && segments[0] === 'api' && segments[1] === 'sessions') {
+        const outcome = await manager.deleteSession(segments[2]!)
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
+        return
+      }
+
+      if (method === 'POST' && segments.length === 4 && segments[0] === 'api' && segments[1] === 'sessions' && segments[3] === 'fork') {
+        const body = await readJsonBody(req)
+        const upToTurnId = typeof body.upToTurnId === 'string' ? body.upToTurnId : undefined
+        const title = typeof body.title === 'string' ? body.title : undefined
+        const outcome = manager.forkSession(segments[2]!, {
+          ...(upToTurnId ? { upToTurnId } : {}),
+          ...(title ? { title } : {}),
+        })
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 201, outcome.session)
+        return
+      }
+
+      if (
+        method === 'POST' &&
+        segments.length === 6 &&
+        segments[0] === 'api' &&
+        segments[1] === 'sessions' &&
+        segments[3] === 'turns' &&
+        segments[5] === 'resume'
+      ) {
+        const body = await readJsonBody(req)
+        const confirmSideEffectsChecked = body.confirmSideEffectsChecked === true
+        const outcome = manager.resumeTurn(segments[2]!, segments[4]!, { confirmSideEffectsChecked })
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 202, {
+          turn: outcome.turn,
+          activeRun: outcome.activeRun,
+        })
         return
       }
 

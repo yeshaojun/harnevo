@@ -2,47 +2,81 @@
  * CLI 参数解析器（零外部依赖）。
  *
  * 职责：解析默认网页工作台模式（无参数或 `web`）、终端交互模式（`chat` / `repl`）、
- * 单次执行模式（`run "<prompt>"`）以及显式权限模式（`--mode read-only | coding`）与帮助信息。
+ * 单次执行模式（`run "<prompt>"`）以及统一四档权限模式（`--permission read-only | ask | auto-edit | full-auto`，
+ * 并向下兼容 `--mode read-only | coding`）与帮助信息。
  */
 
-import type { HarnessMode } from '../recipes/read-only/index.js'
+import type { ContextStrategy } from '../plugins/context-managed/index.js'
+import {
+  normalizePermissionMode,
+  type PermissionMode,
+} from '../plugins/permission/index.js'
+import { toLegacyHarnessMode, type HarnessMode } from '../recipes/unified/index.js'
 
 /** 解析后的 CLI 执行模式。 */
 export type ParsedCliCommand =
-  | { mode: 'web'; harnessMode: HarnessMode; port?: number; open: boolean }
-  | { mode: 'repl'; harnessMode: HarnessMode }
-  | { mode: 'run'; harnessMode: HarnessMode; prompt: string }
+  | {
+      mode: 'web'
+      harnessMode: HarnessMode
+      permissionMode: PermissionMode
+      contextStrategy?: ContextStrategy
+      port?: number
+      open: boolean
+    }
+  | {
+      mode: 'repl'
+      harnessMode: HarnessMode
+      permissionMode: PermissionMode
+      contextStrategy?: ContextStrategy
+      resume?: string
+    }
+  | {
+      mode: 'run'
+      harnessMode: HarnessMode
+      permissionMode: PermissionMode
+      contextStrategy?: ContextStrategy
+      prompt: string
+    }
   | { mode: 'help' }
   | { mode: 'error'; message: string }
+
+function parseContextStrategy(raw: string): ContextStrategy | null {
+  if (raw === 'managed' || raw === 'basic') return raw
+  return null
+}
+
+const PERMISSION_USAGE_ERROR =
+  '仅支持 ask、auto-edit、full-auto（兼容别名 read-only -> ask、coding -> full-auto）。'
 
 /** 返回清晰简洁的 CLI 用法说明。 */
 export function formatCliUsage(): string {
   return [
-    'Harnevo CLI · 本地聊天与白盒轨迹工作台',
+    'Harnevo CLI · 统一本地工作台与终端交互入口',
     '',
     '用法:',
-    '  harnevo [选项]                启动本地网页工作台并自动打开浏览器（默认 read-only）',
-    '  harnevo web [选项]            同上，支持 --port <端口> / -p <端口>、--no-open、--mode <模式>',
-    '  harnevo chat [--mode <模式>]  进入终端交互式 REPL 模式（别名: repl）',
-    '  harnevo run [--mode <模式>] "<prompt>"  在终端执行单次问答并退出',
-    '  harnevo --help                显示此帮助信息',
+    '  harnevo [选项]                          启动本地网页工作台并自动打开浏览器（默认 ask，可在网页实时切换权限）',
+    '  harnevo web [选项]                      同上，支持 --port/-p <端口>、--no-open、--permission/-P <权限>',
+    '  harnevo chat [--permission <权限>] [--resume [id|latest]]  进入终端交互式 REPL（支持续聊、/sessions、/permission 与审批）',
+    '  harnevo run [--permission <权限>] "<prompt>"  在终端执行单次问答并退出（非交互，需审批操作默认安全拒绝）',
+    '  harnevo --help                          显示此帮助信息',
     '',
-    '运行模式 (--mode / -m):',
-    '  read-only (默认)              只读探索工具（read_file / list_dir / glob / grep），零磁盘写入',
-    '  coding                        编码模式（read_file / list_dir / glob / grep / write_file / edit_file / bash + 高危拦截）',
+    '权限模式 (--permission / -P，向下兼容 --mode / -m):',
+    '  ask (默认，兼容别名: read-only)         只读自动放行；写文件与执行命令前均需人工审批（无交互时安全拒绝）',
+    '  auto-edit                               只读与工作区内写文件自动放行；执行命令前需人工审批',
+    '  full-auto (兼容别名: coding)            工作区内读写与受控命令全自动放行（高危拦截底线始终开启）',
+    '',
+    '上下文策略 (--context):',
+    '  managed (默认)                          L1 工具输出微压缩 + L2 语义摘要 + 优雅收尾',
+    '  basic                                   原始无损拼接对照基线（用于 A/B 实验）',
   ].join('\n')
 }
 
-function parseHarnessMode(raw: string): HarnessMode | null {
-  if (raw === 'read-only' || raw === 'coding') return raw
-  return null
-}
-
-/** 解析 web 模式可选参数（--port / -p / --no-open / --mode / -m）。 */
+/** 解析 web 模式可选参数（--port / -p / --no-open / --permission / -P / --mode / -m）。 */
 function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
   let port: number | undefined
   let open = true
-  let harnessMode: HarnessMode = 'read-only'
+  let permissionMode: PermissionMode = 'ask'
+  let contextStrategy: ContextStrategy | undefined
 
   for (let i = 0; i < flagArgs.length; i++) {
     const arg = flagArgs[i]!
@@ -50,22 +84,41 @@ function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
       open = false
       continue
     }
-    if (arg === '--mode' || arg === '-m') {
+    if (arg === '--context') {
       const next = flagArgs[i + 1]
-      const parsed = next ? parseHarnessMode(next) : null
+      const parsed = next ? parseContextStrategy(next) : null
       if (!parsed) {
-        return { mode: 'error', message: `参数 ${arg} 仅支持 read-only 或 coding。` }
+        return { mode: 'error', message: '参数 --context 仅支持 managed 或 basic。' }
       }
-      harnessMode = parsed
+      contextStrategy = parsed
       i += 1
       continue
     }
-    if (arg.startsWith('--mode=')) {
-      const parsed = parseHarnessMode(arg.slice('--mode='.length))
+    if (arg.startsWith('--context=')) {
+      const parsed = parseContextStrategy(arg.slice('--context='.length))
       if (!parsed) {
-        return { mode: 'error', message: '参数 --mode 仅支持 read-only 或 coding。' }
+        return { mode: 'error', message: '参数 --context 仅支持 managed 或 basic。' }
       }
-      harnessMode = parsed
+      contextStrategy = parsed
+      continue
+    }
+    if (arg === '--permission' || arg === '-P' || arg === '--mode' || arg === '-m') {
+      const next = flagArgs[i + 1]
+      const parsed = next ? normalizePermissionMode(next) : null
+      if (!parsed) {
+        return { mode: 'error', message: `参数 ${arg} ${PERMISSION_USAGE_ERROR}` }
+      }
+      permissionMode = parsed
+      i += 1
+      continue
+    }
+    if (arg.startsWith('--permission=') || arg.startsWith('--mode=')) {
+      const rawValue = arg.slice(arg.indexOf('=') + 1)
+      const parsed = normalizePermissionMode(rawValue)
+      if (!parsed) {
+        return { mode: 'error', message: `参数 ${arg.slice(0, arg.indexOf('='))} ${PERMISSION_USAGE_ERROR}` }
+      }
+      permissionMode = parsed
       continue
     }
     if (arg === '--port' || arg === '-p') {
@@ -84,7 +137,7 @@ function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
     if (arg.startsWith('--port=')) {
       const raw = arg.slice('--port='.length)
       if (!/^\d+$/.test(raw)) {
-        return { mode: 'error', message: `参数 --port 需要提供 0–65535 的整数端口号。` }
+        return { mode: 'error', message: '参数 --port 需要提供 0–65535 的整数端口号。' }
       }
       const parsedPort = Number(raw)
       if (!Number.isSafeInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
@@ -98,44 +151,94 @@ function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
     }
     return {
       mode: 'error',
-      message: `未知选项 "${arg}"。web 模式仅支持 --port / -p、--no-open 与 --mode / -m。`,
+      message: `未知选项 "${arg}"。web 模式仅支持 --port / -p、--no-open 与 --permission / -P（兼容 --mode / -m）。`,
     }
   }
 
   return {
     mode: 'web',
-    harnessMode,
+    harnessMode: toLegacyHarnessMode(permissionMode),
+    permissionMode,
+    ...(contextStrategy ? { contextStrategy } : {}),
     ...(port !== undefined ? { port } : {}),
     open,
   }
 }
 
-/** 提取 `chat`/`run` 前置的 `--mode` 选项，返回剩余位置参数。 */
-function extractLeadingMode(args: readonly string[]): { ok: true; harnessMode: HarnessMode; rest: string[] } | { ok: false; message: string } {
-  let harnessMode: HarnessMode = 'read-only'
+/** 提取 `chat`/`run` 前置的 `--permission` / `--mode` / `--context` 选项，返回剩余位置参数。 */
+function extractLeadingPermission(
+  args: readonly string[],
+  allowResume = false,
+):
+  | { ok: true; permissionMode: PermissionMode; contextStrategy?: ContextStrategy; resume?: string; rest: string[] }
+  | { ok: false; message: string } {
+  let permissionMode: PermissionMode = 'ask'
+  let contextStrategy: ContextStrategy | undefined
+  let resume: string | undefined
   const rest: string[] = []
   let i = 0
   while (i < args.length) {
     const arg = args[i]!
-    if (arg === '--mode' || arg === '-m') {
+    if (allowResume && (arg === '--resume' || arg === '-r')) {
       const next = args[i + 1]
-      const parsed = next ? parseHarnessMode(next) : null
-      if (!parsed) return { ok: false, message: `参数 ${arg} 仅支持 read-only 或 coding。` }
-      harnessMode = parsed
+      if (next && !next.startsWith('-')) {
+        resume = next
+        i += 2
+      } else {
+        resume = 'latest'
+        i += 1
+      }
+      continue
+    }
+    if (allowResume && arg.startsWith('--resume=')) {
+      const val = arg.slice('--resume='.length).trim()
+      resume = val || 'latest'
+      i += 1
+      continue
+    }
+    if (arg === '--context') {
+      const next = args[i + 1]
+      const parsed = next ? parseContextStrategy(next) : null
+      if (!parsed) return { ok: false, message: '参数 --context 仅支持 managed 或 basic。' }
+      contextStrategy = parsed
       i += 2
       continue
     }
-    if (arg.startsWith('--mode=')) {
-      const parsed = parseHarnessMode(arg.slice('--mode='.length))
-      if (!parsed) return { ok: false, message: '参数 --mode 仅支持 read-only 或 coding。' }
-      harnessMode = parsed
+    if (arg.startsWith('--context=')) {
+      const parsed = parseContextStrategy(arg.slice('--context='.length))
+      if (!parsed) return { ok: false, message: '参数 --context 仅支持 managed 或 basic。' }
+      contextStrategy = parsed
+      i += 1
+      continue
+    }
+    if (arg === '--permission' || arg === '-P' || arg === '--mode' || arg === '-m') {
+      const next = args[i + 1]
+      const parsed = next ? normalizePermissionMode(next) : null
+      if (!parsed) return { ok: false, message: `参数 ${arg} ${PERMISSION_USAGE_ERROR}` }
+      permissionMode = parsed
+      i += 2
+      continue
+    }
+    if (arg.startsWith('--permission=') || arg.startsWith('--mode=')) {
+      const rawValue = arg.slice(arg.indexOf('=') + 1)
+      const parsed = normalizePermissionMode(rawValue)
+      if (!parsed) {
+        return { ok: false, message: `参数 ${arg.slice(0, arg.indexOf('='))} ${PERMISSION_USAGE_ERROR}` }
+      }
+      permissionMode = parsed
       i += 1
       continue
     }
     rest.push(...args.slice(i))
     break
   }
-  return { ok: true, harnessMode, rest }
+  return {
+    ok: true,
+    permissionMode,
+    ...(contextStrategy ? { contextStrategy } : {}),
+    ...(resume ? { resume } : {}),
+    rest,
+  }
 }
 
 /**
@@ -148,7 +251,7 @@ export function parseCliArgs(rawArgs: readonly string[]): ParsedCliCommand {
   const args = rawArgs[0] === '--' ? rawArgs.slice(1) : [...rawArgs]
 
   if (args.length === 0) {
-    return { mode: 'web', harnessMode: 'read-only', open: true }
+    return { mode: 'web', harnessMode: 'coding', permissionMode: 'ask', open: true }
   }
 
   const [command, ...rest] = args
@@ -165,22 +268,34 @@ export function parseCliArgs(rawArgs: readonly string[]): ParsedCliCommand {
   }
 
   if (command === 'chat' || command === 'repl') {
-    const extracted = extractLeadingMode(rest)
+    const extracted = extractLeadingPermission(rest, true)
     if (!extracted.ok) return { mode: 'error', message: extracted.message }
     if (extracted.rest.length > 0) {
       return { mode: 'error', message: `命令 "${command}" 不接受额外参数：${extracted.rest.join(' ')}。` }
     }
-    return { mode: 'repl', harnessMode: extracted.harnessMode }
+    return {
+      mode: 'repl',
+      harnessMode: toLegacyHarnessMode(extracted.permissionMode),
+      permissionMode: extracted.permissionMode,
+      ...(extracted.contextStrategy ? { contextStrategy: extracted.contextStrategy } : {}),
+      ...(extracted.resume ? { resume: extracted.resume } : {}),
+    }
   }
 
   if (command === 'run') {
-    const extracted = extractLeadingMode(rest)
+    const extracted = extractLeadingPermission(rest)
     if (!extracted.ok) return { mode: 'error', message: extracted.message }
     const prompt = extracted.rest.join(' ').trim()
     if (!prompt) {
       return { mode: 'error', message: '缺少输入内容：请提供要执行的文本，例如 run "ping"。' }
     }
-    return { mode: 'run', harnessMode: extracted.harnessMode, prompt }
+    return {
+      mode: 'run',
+      harnessMode: toLegacyHarnessMode(extracted.permissionMode),
+      permissionMode: extracted.permissionMode,
+      ...(extracted.contextStrategy ? { contextStrategy: extracted.contextStrategy } : {}),
+      prompt,
+    }
   }
 
   return {

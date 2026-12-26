@@ -46,7 +46,7 @@ describe('plugins/tool-write-file', () => {
       expect(created.output).toContain('created')
       expect(await readFile(join(rootDir, 'nested/sub/note.txt'), 'utf8')).toBe('line1\nline2')
 
-      // 覆写已有文件
+      // 覆写已有文件（原子 rename）
       const overwritten = await registry.execute(
         { id: 'w2', name: 'write_file', arguments: { path: 'nested/sub/note.txt', content: 'updated' } },
         new AbortController().signal,
@@ -55,6 +55,24 @@ describe('plugins/tool-write-file', () => {
       expect(overwritten.status).toBe('success')
       expect(overwritten.output).toContain('overwritten')
       expect(await readFile(join(rootDir, 'nested/sub/note.txt'), 'utf8')).toBe('updated')
+
+      // 分块追加（append: true）与追加后总大小超限保护
+      const appended = await registry.execute(
+        { id: 'w2b', name: 'write_file', arguments: { path: 'nested/sub/note.txt', content: '\npart2', append: true } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(appended.status).toBe('success')
+      expect(appended.output).toContain('appended')
+      expect(await readFile(join(rootDir, 'nested/sub/note.txt'), 'utf8')).toBe('updated\npart2')
+
+      const appendOverflow = await registry.execute(
+        { id: 'w2c', name: 'write_file', arguments: { path: 'nested/sub/note.txt', content: 'z'.repeat(120), append: true } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(appendOverflow.status).toBe('error')
+      expect(appendOverflow.output).toContain('content_too_large')
 
       // 严防通过符号链接目录写入尚不存在的新文件（关键安全边界）
       const symEscape = await registry.execute(

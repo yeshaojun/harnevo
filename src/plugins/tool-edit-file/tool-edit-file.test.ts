@@ -27,12 +27,27 @@ describe('plugins/tool-edit-file · 4-level fuzzy matching engine', () => {
     expect(l3).toMatchObject({ ok: true, matchLevel: 3, replacements: 1 })
     if (l3.ok) expect(l3.updatedText).toBe('alpha\nBETA\ngamma\n')
 
-    // Level 4: 模型少敲缩进空格，逐行去空白容错命中并自动对齐原始缩进
-    const indentedSource = 'function demo() {\n    const x = 1\n    return x\n}\n'
-    const l4 = applyFuzzyEdit(indentedSource, 'const x = 1\nreturn x', 'const x = 99\nreturn x + 1')
+    // Level 4: 模型少敲缩进空格，逐行去空白容错命中并自动对齐原始缩进，且保留内部嵌套缩进层次！
+    const indentedSource = 'function demo() {\n    if (ok) {\n      const x = 1\n      return x\n    }\n}\n'
+    const l4 = applyFuzzyEdit(
+      indentedSource,
+      'if (ok) {\n  const x = 1\n  return x\n}',
+      'if (ok) {\n  const x = 99\n  return x + 1\n}',
+    )
     expect(l4).toMatchObject({ ok: true, matchLevel: 4, replacements: 1 })
     if (l4.ok) {
-      expect(l4.updatedText).toBe('function demo() {\n    const x = 99\n    return x + 1\n}\n')
+      expect(l4.updatedText).toBe('function demo() {\n    if (ok) {\n      const x = 99\n      return x + 1\n    }\n}\n')
+    }
+
+    // 行号前缀幻觉吸收：模型误抄 `read_file` 的 `2 | ` 前缀也能精准命中并替换
+    const lineNoRes = applyFuzzyEdit(
+      'const a = 1\nconst b = 2\nconst c = 3\n',
+      ' 2 | const b = 2\n 3 | const c = 3',
+      ' 2 | const b = 20\n 3 | const c = 30',
+    )
+    expect(lineNoRes).toMatchObject({ ok: true, strippedLineNumbers: true, replacements: 1 })
+    if (lineNoRes.ok) {
+      expect(lineNoRes.updatedText).toBe('const a = 1\nconst b = 20\nconst c = 30\n')
     }
   })
 
@@ -116,6 +131,46 @@ describe('plugins/tool-edit-file · ToolRegistry integration', () => {
         4096,
       )
       expect(envRes).toEqual({ callId: 'e5', status: 'error', output: 'path_denied' })
+
+      // 多处原子编辑（edits 数组）：全部成功一次原子落盘；任意一处失败整文件零改动
+      await writeFile(join(rootDir, 'multi.ts'), 'const a = 1\nconst b = 2\nconst c = 3\n')
+      const batchFail = await registry.execute(
+        {
+          id: 'e6',
+          name: 'edit_file',
+          arguments: {
+            path: 'multi.ts',
+            edits: [
+              { oldText: 'const a = 1', newText: 'const a = 10' },
+              { oldText: 'const missing = 999', newText: 'const missing = 0' },
+            ],
+          },
+        },
+        new AbortController().signal,
+        4096,
+      )
+      expect(batchFail.status).toBe('error')
+      expect(batchFail.output).toContain('edit[1] edit_target_not_found')
+      expect(await readFile(join(rootDir, 'multi.ts'), 'utf8')).toBe('const a = 1\nconst b = 2\nconst c = 3\n')
+
+      const batchOk = await registry.execute(
+        {
+          id: 'e7',
+          name: 'edit_file',
+          arguments: {
+            path: 'multi.ts',
+            edits: [
+              { oldText: 'const a = 1', newText: 'const a = 10' },
+              { oldText: 'const c = 3', newText: 'const c = 30' },
+            ],
+          },
+        },
+        new AbortController().signal,
+        4096,
+      )
+      expect(batchOk.status).toBe('success')
+      expect(batchOk.output).toContain('edits=2')
+      expect(await readFile(join(rootDir, 'multi.ts'), 'utf8')).toBe('const a = 10\nconst b = 2\nconst c = 30\n')
     } finally {
       await registryFiber.dispose()
     }

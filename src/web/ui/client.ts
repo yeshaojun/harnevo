@@ -5,6 +5,7 @@
  * 安全 Markdown 渲染、Round -> Request -> Record 可视化时间线与脱敏 JSON 检视。
  */
 
+import { evalClientSource } from './eval-client.js'
 import { browserMarkdownSource } from './markdown.js'
 
 export const workbenchClientScript = `(function () {
@@ -33,6 +34,18 @@ export const workbenchClientScript = `(function () {
     lastEventId: 0,
     sseConnected: false,
     timerHandle: null,
+    mainView: 'chat',
+    evalSubView: 'detail',
+    evalRuns: [],
+    selectedEvalRunId: null,
+    evalDetailCache: new Map(),
+    expandedEvalTasks: new Set(),
+    evalSuiteFilter: 'all',
+    evalTagFilter: 'all',
+    compareBaselineId: null,
+    compareCandidateId: null,
+    evalComparison: null,
+    compareStatusFilter: 'all',
   };
 
   const els = {
@@ -41,9 +54,11 @@ export const workbenchClientScript = `(function () {
     inspector: document.getElementById('inspector'),
     resizer: document.getElementById('resizer'),
     workspaceBadge: document.getElementById('workspace-badge'),
-    modeBadge: document.getElementById('mode-badge'),
+    permissionSelect: document.getElementById('permission-select'),
+    grantsClearBtn: document.getElementById('grants-clear-btn'),
     statusDot: document.getElementById('status-dot'),
     statusText: document.getElementById('status-text'),
+    contextBadge: document.getElementById('context-badge'),
     thinkingBadge: document.getElementById('thinking-badge'),
     configBanner: document.getElementById('config-banner'),
     sessionList: document.getElementById('session-list'),
@@ -65,6 +80,14 @@ export const workbenchClientScript = `(function () {
     modeJsonBtn: document.getElementById('mode-json-btn'),
     copyTraceBtn: document.getElementById('copy-trace-btn'),
     toast: document.getElementById('toast'),
+    navChatBtn: document.getElementById('nav-chat-btn'),
+    navEvalBtn: document.getElementById('nav-eval-btn'),
+    navEvalCount: document.getElementById('nav-eval-count'),
+    evalRefreshBtn: document.getElementById('eval-refresh-btn'),
+    evalRunList: document.getElementById('eval-run-list'),
+    evalSubDetailBtn: document.getElementById('eval-sub-detail-btn'),
+    evalSubCompareBtn: document.getElementById('eval-sub-compare-btn'),
+    evalContent: document.getElementById('eval-content'),
   };
 
   let toastTimer = null;
@@ -119,6 +142,7 @@ export const workbenchClientScript = `(function () {
     const map = {
       completed: '已完成',
       cancelled: '已停止',
+      interrupted: '运行中断',
       max_steps: '达步数上限',
       budget_exceeded: '达预算上限',
       timeout: '已超时',
@@ -131,7 +155,7 @@ export const workbenchClientScript = `(function () {
   function badgeClassForStatus(status) {
     if (status === 'completed') return 'badge-completed';
     if (status === 'running') return 'badge-running';
-    if (status === 'stopped' || status === 'cancelled') return 'badge-stopped';
+    if (status === 'stopped' || status === 'cancelled' || status === 'interrupted') return 'badge-stopped';
     return 'badge-error';
   }
 
@@ -154,32 +178,74 @@ export const workbenchClientScript = `(function () {
     els.toggleSidebarBtn.classList.toggle('active', !state.sidebarCollapsed);
     els.toggleInspectorBtn.classList.toggle('active', !state.inspectorCollapsed);
     els.workspace.dataset.mobileView = state.mobileView;
+    els.workspace.dataset.mainView = state.mainView;
+    if (els.navChatBtn) els.navChatBtn.classList.toggle('active', state.mainView === 'chat');
+    if (els.navEvalBtn) els.navEvalBtn.classList.toggle('active', state.mainView === 'eval');
     document.querySelectorAll('.mobile-tab').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.view === state.mobileView);
     });
   }
 
+  function permissionModeText(perm) {
+    if (perm === 'auto-edit') return '自动编辑模式 (auto-edit · 写自动放行，命令需确认)';
+    if (perm === 'full-auto') return '全自动编码模式 (full-auto · 高危底线开启)';
+    return '逐次审批模式 (ask · 只读自动放行，写与命令需确认)';
+  }
+
   function renderTopbar() {
     const info = state.info;
     if (!info) return;
+    if (els.navEvalCount && typeof info.evalCount === 'number') {
+      els.navEvalCount.textContent = String(info.evalCount);
+    }
     els.workspaceBadge.textContent = info.workspaceName;
     els.workspaceBadge.title = info.workspaceRoot;
 
-    if (els.modeBadge) {
-      const isCoding = info.mode === 'coding';
-      els.modeBadge.textContent = isCoding ? 'Mode: CODING' : 'Mode: READ-ONLY';
-      els.modeBadge.style.display = 'inline-flex';
-      els.modeBadge.style.borderColor = isCoding ? 'var(--border-accent)' : 'var(--border-subtle)';
-      els.modeBadge.style.color = isCoding ? 'var(--accent)' : 'var(--text-secondary)';
+    const perm = info.permissionMode || (info.mode === 'coding' ? 'full-auto' : 'ask');
+    if (els.permissionSelect) {
+      els.permissionSelect.value = perm;
+      els.permissionSelect.disabled = Boolean(info.activeRun);
+      const picker = els.permissionSelect.closest('.permission-picker');
+      if (picker) picker.setAttribute('data-level', perm);
+    }
+    if (els.grantsClearBtn) {
+      const grants = Array.isArray(info.sessionGrants) ? info.sessionGrants : [];
+      if (grants.length > 0) {
+        els.grantsClearBtn.style.display = 'inline-flex';
+        els.grantsClearBtn.textContent = '已授权: ' + grants.join(', ') + ' ×';
+      } else {
+        els.grantsClearBtn.style.display = 'none';
+      }
     }
 
     const active = info.activeRun;
     els.statusDot.className = 'status-dot ' + (active ? 'running' : info.runtimeReady ? 'ready' : 'error');
     els.statusText.textContent = active
-      ? (active.stopping ? '正在停止' : '运行中')
+      ? (active.stopping ? '正在停止' : active.stage === 'awaiting_approval' ? '待审批' : '运行中')
       : info.runtimeReady
         ? '就绪'
         : '需配置 .env';
+
+    if (els.contextBadge) {
+      const ctxStrategy = info.contextStrategy || 'managed';
+      const cs = info.contextStats;
+      if (cs && cs.savedBytes > 0) {
+        const kb = (cs.savedBytes / 1024).toFixed(1);
+        const tag = cs.stage === 'l1_micro' ? 'L1' : cs.stage === 'l2_summary' ? 'L2' : 'L2-trim';
+        els.contextBadge.textContent = 'Ctx: ' + tag + ' · 省 ' + kb + 'KB';
+        els.contextBadge.title =
+          '上下文策略: ' + ctxStrategy +
+          ' | 原始: ' + (cs.rawBytes / 1024).toFixed(1) + ' KiB -> 压缩后: ' + (cs.finalBytes / 1024).toFixed(1) + ' KiB' +
+          ' | L1折叠: ' + cs.compactedToolResults + ' | L2归并: ' + cs.summarizedMessages +
+          (cs.cacheHit ? ' (命中摘要缓存)' : '');
+      } else {
+        els.contextBadge.textContent = 'Ctx: ' + ctxStrategy;
+        els.contextBadge.title = ctxStrategy === 'managed'
+          ? '完整上下文管理（L1 微压缩 + L2 语义摘要 + 优雅收尾）'
+          : '基础上下文对照基线（无压缩）';
+      }
+      els.contextBadge.style.display = 'inline-flex';
+    }
 
     if (info.thinking === 'enabled') {
       els.thinkingBadge.textContent = 'Thinking: ON';
@@ -212,7 +278,7 @@ export const workbenchClientScript = `(function () {
 
     const currentSession = state.sessionCache.get(state.currentSessionId);
     const ctxCount = currentSession ? currentSession.contextTurnCount : 0;
-    const modeLabel = info.mode === 'coding' ? '编码模式（受控读写与命令）' : '只读探索模式';
+    const modeLabel = permissionModeText(perm);
     els.contextHint.textContent = ctxCount > 0
       ? modeLabel + ' · 同会话连续上下文（已携带 ' + ctxCount + ' 轮）'
       : modeLabel + ' · Enter 发送 · Shift+Enter 换行';
@@ -221,11 +287,18 @@ export const workbenchClientScript = `(function () {
   function renderSidebar() {
     els.sessionList.innerHTML = state.sessions.map((s) => {
       const active = s.id === state.currentSessionId;
+      const flags = [];
+      if (s.hasInterruptedTurn) flags.push('中断');
+      if (s.forkedFrom) flags.push('分支');
+      const flagText = flags.length ? ' · ' + flags.join('/') : '';
       return (
-        '<button type="button" class="nav-item' + (active ? ' active' : '') + '" data-session-id="' + escapeHtml(s.id) + '">' +
-          '<div class="nav-item-title">' + escapeHtml(s.title) + '</div>' +
-          '<div class="nav-item-meta"><span>' + s.turnCount + ' 轮 · 上下文 ' + s.contextTurnCount + '</span><span>' + escapeHtml(formatShortTime(s.updatedAt)) + '</span></div>' +
-        '</button>'
+        '<div class="session-row">' +
+          '<button type="button" class="nav-item' + (active ? ' active' : '') + '" data-session-id="' + escapeHtml(s.id) + '">' +
+            '<div class="nav-item-title">' + escapeHtml(s.title) + '</div>' +
+            '<div class="nav-item-meta"><span>' + s.turnCount + ' 轮 · 上下文 ' + s.contextTurnCount + escapeHtml(flagText) + '</span><span>' + escapeHtml(formatShortTime(s.updatedAt)) + '</span></div>' +
+          '</button>' +
+          '<button type="button" class="session-del-btn" data-delete-session="' + escapeHtml(s.id) + '" title="删除此会话">×</button>' +
+        '</div>'
       );
     }).join('') || '<div style="padding:8px 10px;color:var(--text-muted);font-size:12px;">暂无会话</div>';
 
@@ -243,25 +316,53 @@ export const workbenchClientScript = `(function () {
     }).join('') || '<div style="padding:8px 10px;color:var(--text-muted);font-size:12px;">暂无轨迹记录</div>';
   }
 
+  function renderApprovalCard(req) {
+    if (!req) return '';
+    const effectLabel = req.sideEffect === 'exec' ? '命令执行 (exec)' : '文件修改 (write)';
+    return (
+      '<div class="approval-card" data-approval-id="' + escapeHtml(req.id) + '">' +
+        '<div class="approval-head">' +
+          '<div class="approval-title"><span>🛡️</span><span>需要人工审批 · ' + escapeHtml(req.toolName) + '</span></div>' +
+          '<span class="badge badge-neutral">' + escapeHtml(effectLabel) + '</span>' +
+        '</div>' +
+        '<div class="approval-summary">' + escapeHtml(req.summary) + '</div>' +
+        '<pre class="approval-args">' + escapeHtml(req.argsPreview || '{}') + '</pre>' +
+        '<div class="approval-actions">' +
+          '<button type="button" class="btn-approval btn-approval-allow" data-approval-decision="allow_once" data-approval-req="' + escapeHtml(req.id) + '">✓ 允许本次</button>' +
+          '<button type="button" class="btn-approval btn-approval-session" data-approval-decision="allow_session" data-approval-req="' + escapeHtml(req.id) + '">★ 本会话放行 ' + escapeHtml(req.toolName) + '</button>' +
+          '<button type="button" class="btn-approval btn-approval-deny" data-approval-decision="deny" data-approval-req="' + escapeHtml(req.id) + '">✕ 拒绝</button>' +
+        '</div>' +
+      '</div>'
+    );
+  }
+
   function renderLiveRail(activeRun) {
     const order = ['preparing', 'model_request', 'tool_executing', 'finalizing'];
     const labels = {
       preparing: '组装上下文',
       model_request: '模型推理',
-      tool_executing: '只读工具',
+      tool_executing: '工具执行',
       finalizing: '整理回答',
     };
-    const currentIdx = Math.max(0, order.indexOf(activeRun.stage === 'stopping' ? 'finalizing' : activeRun.stage));
+    const normalizedStage =
+      activeRun.stage === 'stopping'
+        ? 'finalizing'
+        : activeRun.stage === 'awaiting_approval'
+          ? 'tool_executing'
+          : activeRun.stage;
+    const currentIdx = Math.max(0, order.indexOf(normalizedStage));
     const elapsed = Math.max(0, Date.now() - new Date(activeRun.startedAt).getTime());
 
     const stepsHtml = order.map((key, idx) => {
-      const cls = activeRun.stage === key ? 'current' : idx < currentIdx ? 'done' : '';
+      const cls = normalizedStage === key ? 'current' : idx < currentIdx ? 'done' : '';
       return '<div class="stage-step ' + cls + '"><span class="stage-pip"></span><span>' + labels[key] + '</span></div>';
     }).join('');
 
     const toolPill = activeRun.activeToolName
       ? '<span class="badge badge-info">' + escapeHtml(activeRun.activeToolName + (activeRun.activeToolPath ? ' · ' + activeRun.activeToolPath : '')) + '</span>'
       : '';
+
+    const pendingApproval = state.info ? state.info.pendingApproval : null;
 
     return (
       '<div class="live-rail">' +
@@ -273,6 +374,7 @@ export const workbenchClientScript = `(function () {
           '</div>' +
         '</div>' +
         '<div class="stage-stepper">' + stepsHtml + '</div>' +
+        renderApprovalCard(pendingApproval) +
       '</div>'
     );
   }
@@ -319,27 +421,64 @@ export const workbenchClientScript = `(function () {
     const html = session.turns.map((turn) => {
       const isRunning = turn.status === 'running' && activeRun && activeRun.turnId === turn.id;
       const isSelected = turn.roundId && turn.roundId === state.selectedRoundId;
-      const statusBadge = '<span class="badge ' + badgeClassForStatus(turn.status) + '">' + escapeHtml(isRunning ? '执行中' : stopReasonLabel(turn.stopReason, turn.detail)) + '</span>';
+      const statusBadge = '<span class="badge ' + badgeClassForStatus(turn.status) + '">' + escapeHtml(isRunning ? '执行中' : turn.status === 'interrupted' ? '进程中断' : stopReasonLabel(turn.stopReason, turn.detail)) + '</span>';
       const contextChip = turn.status !== 'running'
         ? (turn.includedInContext
             ? '<span class="badge badge-neutral" title="已加入同会话后续上下文">已入上下文</span>'
-            : '<span class="badge badge-neutral" title="失败或取消轮次不污染后续上下文">未入上下文</span>')
+            : '<span class="badge badge-neutral" title="失败、取消或中断轮次不污染后续上下文">未入上下文</span>')
         : '';
 
       const metrics = [];
       if (typeof turn.durationMs === 'number') metrics.push('<span class="metric-chip">' + escapeHtml(formatDuration(turn.durationMs)) + '</span>');
       if (turn.usage) metrics.push('<span class="metric-chip">' + escapeHtml(formatTokens(turn.usage)) + '</span>');
+      if (turn.status === 'completed') {
+        metrics.push(
+          '<button type="button" class="trace-jump-btn" data-fork-session="' + escapeHtml(turn.sessionId) + '" data-fork-turn="' + escapeHtml(turn.id) + '" title="从此轮分叉出一条独立新会话">⑂ 分叉</button>'
+        );
+      }
       if (turn.roundId) {
         metrics.push(
           '<button type="button" class="trace-jump-btn" data-select-round="' + escapeHtml(turn.roundId) + '">轨迹 #' + escapeHtml(turn.roundId.slice(0, 8)) + '</button>'
         );
       }
 
+      const recoveryHtml = turn.status === 'interrupted'
+        ? (function () {
+            const rec = turn.recovery || { hasUnverifiedSideEffects: false, unverifiedEffects: [], summary: '上次运行异常中断，可选择重试或继续新提问。' };
+            const risky = Boolean(rec.hasUnverifiedSideEffects);
+            const effectsList = (rec.unverifiedEffects || []).length > 0
+              ? '<ul class="recovery-effects">' + rec.unverifiedEffects.map((ef) => (
+                  '<li>' + escapeHtml(ef.toolName + (ef.target ? '(' + ef.target + ')' : '') + ' · ' + ef.status) + '</li>'
+                )).join('') + '</ul>'
+              : '';
+            const checkHtml = risky
+              ? '<label class="recovery-check"><input type="checkbox" data-recovery-confirm="' + escapeHtml(turn.id) + '" />我已核对工作区状态，确认可安全重试</label>'
+              : '<span style="color:var(--text-secondary);font-size:12px;">已核对轨迹，无未确认写/执行副作用</span>';
+            return (
+              '<div class="recovery-card' + (risky ? ' danger' : '') + '">' +
+                '<div><strong>' + (risky ? '⚠️ 中断恢复（含未核实副作用）' : '↻ 中断恢复') + '</strong> · ' + escapeHtml(rec.summary) + '</div>' +
+                effectsList +
+                '<div class="recovery-actions">' +
+                  checkHtml +
+                  '<button type="button" class="btn-approval btn-approval-allow" data-resume-session="' + escapeHtml(turn.sessionId) + '" data-resume-turn="' + escapeHtml(turn.id) + '" data-resume-risky="' + (risky ? '1' : '0') + '"' + (activeRun ? ' disabled' : '') + '>↻ 重试此轮</button>' +
+                '</div>' +
+              '</div>'
+            );
+          })()
+        : '';
+
+      const streamPreview = isRunning && (turn.output || activeRun.streamingText)
+        ? '<div class="markdown-body streaming-body" style="margin-top:12px;">' +
+            renderSafeMarkdown(turn.output || activeRun.streamingText || '') +
+            '<span class="stream-caret" aria-hidden="true"></span>' +
+          '</div>'
+        : '';
+
       const bodyHtml = isRunning
-        ? renderLiveRail(activeRun)
+        ? renderLiveRail(activeRun) + streamPreview
         : (turn.output
-            ? '<div class="markdown-body">' + renderSafeMarkdown(turn.output) + '</div>'
-            : '<div style="color:var(--text-muted);font-size:13px;">本次运行未生成最终文本输出，可在右侧轨迹查看具体终止原因。</div>');
+            ? '<div class="markdown-body">' + renderSafeMarkdown(turn.output) + '</div>' + recoveryHtml
+            : '<div style="color:var(--text-muted);font-size:13px;">本次运行未生成最终文本输出，可在右侧轨迹查看具体终止原因。</div>' + recoveryHtml);
 
       return (
         '<article class="turn-block">' +
@@ -598,6 +737,58 @@ export const workbenchClientScript = `(function () {
     }
   }
 
+  async function forkSessionAtTurn(sessionId, upToTurnId) {
+    try {
+      const forked = await apiFetch('/api/sessions/' + encodeURIComponent(sessionId) + '/fork', {
+        method: 'POST',
+        body: JSON.stringify({ upToTurnId }),
+      });
+      upsertSessionSummary(forked);
+      state.currentSessionId = forked.id;
+      renderTopbar();
+      renderSidebar();
+      renderChat();
+      showToast('已分叉创建新会话分支');
+    } catch (err) {
+      showToast(err.message || '分叉会话失败');
+    }
+  }
+
+  async function deleteSessionById(sessionId) {
+    try {
+      await apiFetch('/api/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
+      state.sessionCache.delete(sessionId);
+      await hydrateAll(true);
+      showToast('已删除会话');
+    } catch (err) {
+      showToast(err.message || '删除会话失败');
+    }
+  }
+
+  async function resumeInterruptedTurn(sessionId, turnId, risky) {
+    let confirmSideEffectsChecked = false;
+    if (risky) {
+      const cb = document.querySelector('[data-recovery-confirm="' + CSS.escape(turnId) + '"]');
+      confirmSideEffectsChecked = Boolean(cb && cb.checked);
+      if (!confirmSideEffectsChecked) {
+        showToast('请先核对工作区状态并勾选确认框后再重试');
+        return;
+      }
+    }
+    try {
+      await apiFetch(
+        '/api/sessions/' + encodeURIComponent(sessionId) + '/turns/' + encodeURIComponent(turnId) + '/resume',
+        {
+          method: 'POST',
+          body: JSON.stringify({ confirmSideEffectsChecked }),
+        },
+      );
+      showToast('已发起重试');
+    } catch (err) {
+      showToast(err.message || '重试失败');
+    }
+  }
+
   async function submitPrompt(text) {
     const input = (text !== undefined ? text : els.composerInput.value).trim();
     if (!input) return;
@@ -629,6 +820,55 @@ export const workbenchClientScript = `(function () {
       showToast('已发送停止信号，正在安全结算轨迹…');
     } catch (err) {
       showToast(err.message || '停止失败');
+    }
+  }
+
+  async function changePermissionMode(nextMode) {
+    try {
+      const res = await apiFetch('/api/permission', {
+        method: 'POST',
+        body: JSON.stringify({ permissionMode: nextMode }),
+      });
+      if (state.info) {
+        state.info.mode = res.mode;
+        state.info.permissionMode = res.permissionMode;
+        state.info.toolNames = res.toolNames || [];
+        if (res.budget) state.info.budget = res.budget;
+        state.info.sessionGrants = res.sessionGrants || [];
+      }
+      renderTopbar();
+      renderChat();
+      showToast('已切换至 ' + permissionModeText(res.permissionMode));
+    } catch (err) {
+      renderTopbar();
+      showToast(err.message || '切换权限模式失败');
+    }
+  }
+
+  async function clearSessionGrants() {
+    try {
+      await apiFetch('/api/permission/grants/clear', { method: 'POST', body: JSON.stringify({}) });
+      if (state.info) state.info.sessionGrants = [];
+      renderTopbar();
+      showToast('已清空本会话免审批授权');
+    } catch (err) {
+      showToast(err.message || '清空授权失败');
+    }
+  }
+
+  async function resolvePendingApproval(requestId, decision) {
+    try {
+      await apiFetch('/api/approvals/' + encodeURIComponent(requestId) + '/resolve', {
+        method: 'POST',
+        body: JSON.stringify({ decision }),
+      });
+      if (state.info && state.info.pendingApproval && state.info.pendingApproval.id === requestId) {
+        state.info.pendingApproval = null;
+      }
+      renderTopbar();
+      renderChat();
+    } catch (err) {
+      showToast(err.message || '提交审批失败');
     }
   }
 
@@ -699,8 +939,62 @@ export const workbenchClientScript = `(function () {
       return;
     }
 
+    if (ev.type === 'permission_changed') {
+      state.info.mode = ev.mode;
+      state.info.permissionMode = ev.permissionMode;
+      state.info.toolNames = ev.toolNames || [];
+      if (ev.budget) state.info.budget = ev.budget;
+      state.info.sessionGrants = ev.sessionGrants || [];
+      renderTopbar();
+      renderChat();
+      return;
+    }
+
+    if (ev.type === 'approval_required') {
+      state.info.pendingApproval = ev.request;
+      if (ev.activeRun !== undefined) state.info.activeRun = ev.activeRun;
+      renderTopbar();
+      renderChat();
+      scrollChatToBottom();
+      return;
+    }
+
+    if (ev.type === 'text_delta') {
+      if (state.info.activeRun && state.info.activeRun.turnId === ev.turnId) {
+        state.info.activeRun.streamingText = (state.info.activeRun.streamingText || '') + ev.delta;
+      }
+      const session = state.sessionCache.get(ev.sessionId);
+      if (session) {
+        const turn = session.turns.find((t) => t.id === ev.turnId);
+        if (turn) {
+          turn.output = (turn.output || '') + ev.delta;
+        }
+      }
+      renderChat();
+      scrollChatToBottom();
+      return;
+    }
+
+    if (ev.type === 'context_stats') {
+      state.info.contextStats = ev.stats;
+      renderTopbar();
+      return;
+    }
+
+    if (ev.type === 'approval_resolved') {
+      if (state.info.pendingApproval && state.info.pendingApproval.id === ev.requestId) {
+        state.info.pendingApproval = null;
+      }
+      state.info.sessionGrants = ev.sessionGrants || [];
+      if (ev.activeRun !== undefined) state.info.activeRun = ev.activeRun;
+      renderTopbar();
+      renderChat();
+      return;
+    }
+
     if (ev.type === 'run_finished') {
       state.info.activeRun = null;
+      state.info.pendingApproval = null;
       if (ev.summary) {
         upsertTraceSummary(ev.summary);
         const cached = state.traceCache.get(ev.summary.roundId);
@@ -801,6 +1095,38 @@ export const workbenchClientScript = `(function () {
   function bindEvents() {
     els.newSessionBtn.addEventListener('click', createNewSession);
 
+    if (els.permissionSelect) {
+      els.permissionSelect.addEventListener('change', (e) => {
+        const next = e.target && e.target.value;
+        if (next) changePermissionMode(next);
+      });
+    }
+    if (els.grantsClearBtn) {
+      els.grantsClearBtn.addEventListener('click', clearSessionGrants);
+    }
+
+    if (els.navChatBtn) els.navChatBtn.addEventListener('click', () => setMainView('chat'));
+    if (els.navEvalBtn) els.navEvalBtn.addEventListener('click', () => setMainView('eval'));
+    if (els.evalRefreshBtn) {
+      els.evalRefreshBtn.addEventListener('click', () => {
+        loadEvalRuns(true)
+          .then(() => showToast('已刷新评测记录'))
+          .catch((err) => showToast(err.message || '刷新失败'));
+      });
+    }
+    if (els.evalSubDetailBtn) {
+      els.evalSubDetailBtn.addEventListener('click', () => {
+        state.evalSubView = 'detail';
+        renderEvalCenter();
+      });
+    }
+    if (els.evalSubCompareBtn) {
+      els.evalSubCompareBtn.addEventListener('click', () => {
+        state.evalSubView = 'compare';
+        loadEvalComparison();
+      });
+    }
+
     els.toggleSidebarBtn.addEventListener('click', () => {
       state.sidebarCollapsed = !state.sidebarCollapsed;
       applyLayoutState();
@@ -877,6 +1203,30 @@ export const workbenchClientScript = `(function () {
       const target = e.target instanceof Element ? e.target : null;
       if (!target) return;
 
+      const delSessionBtn = target.closest('[data-delete-session]');
+      if (delSessionBtn) {
+        const id = delSessionBtn.getAttribute('data-delete-session');
+        if (id) await deleteSessionById(id);
+        return;
+      }
+
+      const forkBtn = target.closest('[data-fork-session]');
+      if (forkBtn) {
+        const sid = forkBtn.getAttribute('data-fork-session');
+        const tid = forkBtn.getAttribute('data-fork-turn');
+        if (sid) await forkSessionAtTurn(sid, tid || undefined);
+        return;
+      }
+
+      const resumeBtn = target.closest('[data-resume-session]');
+      if (resumeBtn) {
+        const sid = resumeBtn.getAttribute('data-resume-session');
+        const tid = resumeBtn.getAttribute('data-resume-turn');
+        const risky = resumeBtn.getAttribute('data-resume-risky') === '1';
+        if (sid && tid) await resumeInterruptedTurn(sid, tid, risky);
+        return;
+      }
+
       const sessionBtn = target.closest('[data-session-id]');
       if (sessionBtn) {
         const id = sessionBtn.getAttribute('data-session-id');
@@ -907,6 +1257,14 @@ export const workbenchClientScript = `(function () {
         return;
       }
 
+      const approvalBtn = target.closest('[data-approval-decision]');
+      if (approvalBtn) {
+        const reqId = approvalBtn.getAttribute('data-approval-req');
+        const decision = approvalBtn.getAttribute('data-approval-decision');
+        if (reqId && decision) await resolvePendingApproval(reqId, decision);
+        return;
+      }
+
       const seqBtn = target.closest('[data-toggle-seq]');
       if (seqBtn) {
         const key = seqBtn.getAttribute('data-toggle-seq');
@@ -931,6 +1289,80 @@ export const workbenchClientScript = `(function () {
             showToast('复制失败');
           }
         }
+        return;
+      }
+
+      // 评测中心交互委托
+      const pinBaseBtn = target.closest('[data-pin-baseline]');
+      if (pinBaseBtn) {
+        const rid = pinBaseBtn.getAttribute('data-pin-baseline');
+        if (rid) {
+          state.compareBaselineId = rid;
+          state.evalSubView = 'compare';
+          await loadEvalComparison();
+        }
+        return;
+      }
+
+      const pinCandBtn = target.closest('[data-pin-candidate]');
+      if (pinCandBtn) {
+        const rid = pinCandBtn.getAttribute('data-pin-candidate');
+        if (rid) {
+          state.compareCandidateId = rid;
+          state.evalSubView = 'compare';
+          await loadEvalComparison();
+        }
+        return;
+      }
+
+      const evalCard = target.closest('[data-eval-select]');
+      if (evalCard) {
+        const rid = evalCard.getAttribute('data-eval-select');
+        if (rid) {
+          state.evalSubView = 'detail';
+          await selectEvalRun(rid);
+        }
+        return;
+      }
+
+      const evalTraceBtn = target.closest('[data-eval-trace-run]');
+      if (evalTraceBtn) {
+        const runId = evalTraceBtn.getAttribute('data-eval-trace-run');
+        const roundId = evalTraceBtn.getAttribute('data-eval-trace-round');
+        if (runId && roundId) await openEvalTrialTrace(runId, roundId);
+        return;
+      }
+
+      const toggleTaskBtn = target.closest('[data-eval-toggle-task]');
+      if (toggleTaskBtn) {
+        const tid = toggleTaskBtn.getAttribute('data-eval-toggle-task');
+        if (tid) {
+          if (state.expandedEvalTasks.has(tid)) state.expandedEvalTasks.delete(tid);
+          else state.expandedEvalTasks.add(tid);
+          renderEvalCenter();
+        }
+        return;
+      }
+
+      const suiteChip = target.closest('[data-eval-suite-filter]');
+      if (suiteChip) {
+        state.evalSuiteFilter = suiteChip.getAttribute('data-eval-suite-filter') || 'all';
+        renderEvalCenter();
+        return;
+      }
+
+      const tagChip = target.closest('[data-eval-tag-filter]');
+      if (tagChip) {
+        state.evalTagFilter = tagChip.getAttribute('data-eval-tag-filter') || 'all';
+        renderEvalCenter();
+        return;
+      }
+
+      const cmpFilterChip = target.closest('[data-compare-status-filter]');
+      if (cmpFilterChip) {
+        state.compareStatusFilter = cmpFilterChip.getAttribute('data-compare-status-filter') || 'all';
+        renderEvalCenter();
+        return;
       }
     });
 
@@ -956,6 +1388,8 @@ export const workbenchClientScript = `(function () {
       });
     }
   }
+
+  ${evalClientSource}
 
   initTheme();
   applyLayoutState();

@@ -114,6 +114,18 @@ export type ToolMiddleware = (
   next: () => Promise<ToolExecutionOutcome>,
 ) => Promise<ToolExecutionOutcome>
 
+/**
+ * 工具定义可见性过滤器（用于权限模式等治理策略按元数据动态控制暴露给模型的工具列表）。
+ * 返回 false 时该工具不会进入 `definitions`，但仍由注册表路由至中间件以返回精准权限错误码。
+ */
+export type ToolDefinitionFilter = (info: RegisteredToolInfo) => boolean
+
+/**
+ * 并发安全治理守卫：任一守卫返回 false 时，ToolRegistry 强制 Fail-Closed 走串行屏障
+ * （例如权限策略判定本次调用需人工审批，绝不可并发弹多张审批卡片）。
+ */
+export type ToolConcurrencyGuard = (info: RegisteredToolInfo, call: ToolCall) => boolean
+
 /** ToolRegistry 服务构造配置。 */
 export interface ToolRegistryOptions {
   /** 统一文本脱敏函数，作为所有工具输出兜底防线。 */

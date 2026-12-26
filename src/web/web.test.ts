@@ -350,4 +350,439 @@ describe('web/server · end-to-end chat, trace, redaction & security contracts',
     const raw = await readFile(join(runsDir, '2026-12-23T01-00-00-000Z-unfinished-round-1.jsonl'), 'utf8')
     expect(raw).toContain('broken_truncated_json')
   })
+
+  it('exposes read-only Eval Center endpoints for listing, detail, two-run version comparison, and Trial trace replay', async () => {
+    const evalsRoot = join(root, 'runs', 'evals')
+    const baseDir = join(evalsRoot, 'eval-v1-base', 'trials')
+    const candDir = join(evalsRoot, 'eval-v2-cand', 'trials')
+    await mkdir(baseDir, { recursive: true })
+    await mkdir(candDir, { recursive: true })
+
+    await writeFile(
+      join(baseDir, '2026-12-24T10-00-00-000Z-trial-round-a1.jsonl'),
+      [
+        JSON.stringify({
+          formatVersion: 1,
+          roundId: 'trial-round-a1',
+          seq: 1,
+          at: '2026-12-24T10:00:00.000Z',
+          type: 'round_started',
+          input: '测试问题',
+          modelId: '[REDACTED]',
+        }),
+        JSON.stringify({
+          formatVersion: 1,
+          roundId: 'trial-round-a1',
+          seq: 2,
+          at: '2026-12-24T10:00:01.000Z',
+          type: 'round_finished',
+          stopReason: 'completed',
+          durationMs: 1000,
+        }),
+      ].join('\n') + '\n',
+    )
+
+    const baseSummary = {
+      meta: {
+        formatVersion: 1,
+        runId: 'eval-v1-base',
+        label: 'v1-basic',
+        recipe: 'read-only',
+        gitCommit: '111aaaa',
+        trialsPerTask: 1,
+        startedAt: '2026-12-24T10:00:00.000Z',
+        finishedAt: '2026-12-24T10:00:10.000Z',
+        durationMs: 10_000,
+      },
+      metrics: {
+        taskCount: 1,
+        totalTrials: 1,
+        passAt1: 0,
+        passAtK: 0,
+        passPowerK: 0,
+        averageScore: 0.4,
+        medianDurationMs: 1000,
+        p95DurationMs: 1000,
+        totalTokens: 5000,
+        stopReasons: { budget_exceeded: 1 },
+      },
+      tasks: [
+        {
+          taskId: 'ctx-task-1',
+          version: 'v1',
+          title: '紧预算任务',
+          suite: 'capability',
+          mode: 'read-only',
+          tags: ['context'],
+          trialCount: 1,
+          passCount: 0,
+          passRate: 0,
+          passAt1: 0,
+          passAtK: 0,
+          passPowerK: 0,
+          averageScore: 0.4,
+          medianDurationMs: 1000,
+          totalTokens: 5000,
+          averageTokens: 5000,
+          stopReasons: { budget_exceeded: 1 },
+          trials: [
+            {
+              trialIndex: 1,
+              passed: false,
+              score: 0.4,
+              stopReason: 'budget_exceeded',
+              durationMs: 1000,
+              stepCount: 2,
+              toolCallCount: 1,
+              roundId: 'trial-round-a1',
+              traceFile: '2026-12-24T10-00-00-000Z-trial-round-a1.jsonl',
+              graderResults: [],
+            },
+          ],
+        },
+      ],
+    }
+
+    const candSummary = {
+      ...baseSummary,
+      meta: {
+        ...baseSummary.meta,
+        runId: 'eval-v2-cand',
+        label: 'v2-compact',
+        gitCommit: '222bbbb',
+        startedAt: '2026-12-24T11:00:00.000Z',
+        finishedAt: '2026-12-24T11:00:08.000Z',
+        durationMs: 8_000,
+      },
+      metrics: {
+        ...baseSummary.metrics,
+        passAt1: 1,
+        passAtK: 1,
+        passPowerK: 1,
+        averageScore: 1,
+        medianDurationMs: 700,
+        p95DurationMs: 700,
+        totalTokens: 2800,
+        stopReasons: { completed: 1 },
+      },
+      tasks: [
+        {
+          ...baseSummary.tasks[0]!,
+          passCount: 1,
+          passRate: 1,
+          passAt1: 1,
+          passAtK: 1,
+          passPowerK: 1,
+          averageScore: 1,
+          medianDurationMs: 700,
+          totalTokens: 2800,
+          averageTokens: 2800,
+          stopReasons: { completed: 1 },
+        },
+      ],
+    }
+
+    await writeFile(join(evalsRoot, 'eval-v1-base', 'summary.json'), JSON.stringify(baseSummary))
+    await writeFile(join(evalsRoot, 'eval-v2-cand', 'summary.json'), JSON.stringify(candSummary))
+
+    const server = await startWorkbenchServer({ workspaceRoot: root, port: 0 })
+    servers.push(server)
+
+    const html = await (await fetch(`${server.url}/`)).text()
+    expect(html).toContain('id="nav-eval-btn"')
+    expect(html).toContain('评测中心')
+    expect(html).toContain('id="eval-pane"')
+
+    const state = await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)
+    expect(state.evalCount).toBe(2)
+
+    const { evals } = await fetchJson<{ evals: Array<{ meta: { runId: string } }> }>(`${server.url}/api/evals`)
+    expect(evals.map(e => e.meta.runId)).toEqual(['eval-v2-cand', 'eval-v1-base'])
+
+    const detail = await fetchJson<{ meta: { label: string }; tasks: unknown[] }>(`${server.url}/api/evals/eval-v1-base`)
+    expect(detail.meta.label).toBe('v1-basic')
+    expect(detail.tasks).toHaveLength(1)
+
+    const cmp = await fetchJson<{
+      summary: { improved: number; regressed: number }
+      metricsDelta: { passAt1: number; totalTokens: number }
+    }>(`${server.url}/api/evals/compare?baseline=eval-v1-base&candidate=eval-v2-cand`)
+    expect(cmp.summary.improved).toBe(1)
+    expect(cmp.summary.regressed).toBe(0)
+    expect(cmp.metricsDelta.passAt1).toBe(1)
+    expect(cmp.metricsDelta.totalTokens).toBe(-2200)
+
+    const trialTrace = await fetchJson<TraceRoundDetail>(
+      `${server.url}/api/evals/eval-v1-base/trials/trial-round-a1/trace`,
+    )
+    expect(trialTrace.summary.roundId).toBe('trial-round-a1')
+    expect(trialTrace.summary.stopReason).toBe('completed')
+    expect(trialTrace.records).toHaveLength(2)
+
+    // 参数缺失与路径穿越拦截
+    expect((await fetch(`${server.url}/api/evals/compare`)).status).toBe(400)
+    expect((await fetch(`${server.url}/api/evals/..%2F..%2Fetc`)).status).toBe(404)
+  })
+
+  it('supports runtime permission mode switching and interactive Web approval flow without restarting', async () => {
+    let step = 0
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      step += 1
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content?: string }> }
+      if (step === 1) {
+        return new Response(
+          JSON.stringify({
+            model: FAKE_MODEL,
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call-write-1',
+                      type: 'function',
+                      function: {
+                        name: 'write_file',
+                        arguments: JSON.stringify({ path: 'created.txt', content: 'approved-content\n' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 30, completion_tokens: 15 },
+          }),
+        )
+      }
+      expect(body.messages.at(-1)?.content).toContain('wrote created.txt')
+      return makeReply('已在用户审批后创建 created.txt。')
+    })
+
+    const server = await boot(transport)
+
+    // 1. 初始默认 ask（暴露全部 7 个工具，写/执行需人工审批）
+    const initial = await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)
+    expect(initial.permissionMode).toBe('ask')
+    expect(initial.toolNames).toEqual(['read_file', 'list_dir', 'glob', 'grep', 'write_file', 'edit_file', 'bash'])
+
+    // 2. 在线切换为 auto-edit 再切回 ask，确认均可即时切换
+    const switchRes = await fetch(`${server.url}/api/permission`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Harnevo-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ permissionMode: 'auto-edit' }),
+    })
+    expect(switchRes.status).toBe(200)
+    expect((await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)).permissionMode).toBe('auto-edit')
+
+    const backToAsk = await fetch(`${server.url}/api/permission`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Harnevo-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ permissionMode: 'ask' }),
+    })
+    expect(backToAsk.status).toBe(200)
+    const afterSwitch = await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)
+    expect(afterSwitch.permissionMode).toBe('ask')
+    expect(afterSwitch.toolNames).toContain('write_file')
+    expect(afterSwitch.toolNames).toContain('bash')
+
+    // 3. 发起写文件任务：挂起在 awaiting_approval，此时禁止切换权限（409）
+    const { sessions } = await fetchJson<{ sessions: SessionSummary[] }>(`${server.url}/api/sessions`)
+    const sessionId = sessions[0]!.id
+    const runRes = await fetch(`${server.url}/api/sessions/${sessionId}/runs`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Harnevo-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ input: '创建 created.txt' }),
+    })
+    expect(runRes.status).toBe(202)
+
+    let approvalId = ''
+    await vi.waitFor(async () => {
+      const state = await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)
+      expect(state.activeRun?.stage).toBe('awaiting_approval')
+      expect(state.pendingApproval?.toolName).toBe('write_file')
+      approvalId = state.pendingApproval!.id
+    }, { timeout: 5_000 })
+
+    const conflictSwitch = await fetch(`${server.url}/api/permission`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Harnevo-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ permissionMode: 'full-auto' }),
+    })
+    expect(conflictSwitch.status).toBe(409)
+
+    // 4. 提交 allow_session 审批裁决：工具放行执行、写入文件并记录会话授权
+    const resolveRes = await fetch(`${server.url}/api/approvals/${approvalId}/resolve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Harnevo-Token': server.sessionToken,
+      },
+      body: JSON.stringify({ decision: 'allow_session' }),
+    })
+    expect(resolveRes.status).toBe(200)
+
+    await waitForIdle(server)
+    expect(await readFile(join(root, 'created.txt'), 'utf8')).toBe('approved-content\n')
+
+    const afterRun = await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)
+    expect(afterRun.pendingApproval).toBeNull()
+    expect(afterRun.sessionGrants).toEqual(['write_file'])
+
+    // 5. 清空本会话授权
+    const clearRes = await fetch(`${server.url}/api/permission/grants/clear`, {
+      method: 'POST',
+      headers: { 'X-Harnevo-Token': server.sessionToken },
+      body: '{}',
+    })
+    expect(clearRes.status).toBe(200)
+    const afterClear = await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)
+    expect(afterClear.sessionGrants).toEqual([])
+  })
+
+  it('persists sessions across restarts, guards interrupted write side effects on resume, and supports fork & delete', async () => {
+    const seenPayloads: Array<{ messages: Array<{ role: string; content?: string }> }> = []
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content?: string }> }
+      seenPayloads.push(body)
+      return makeReply(`回复第 ${seenPayloads.length} 次`)
+    })
+
+    // 1. 第一次启动：完成 2 轮问答并关闭服务（模拟重启）
+    const server1 = await boot(transport)
+    const { sessions: s1List } = await fetchJson<{ sessions: SessionSummary[] }>(`${server1.url}/api/sessions`)
+    const origSessionId = s1List[0]!.id
+
+    await fetch(`${server1.url}/api/sessions/${origSessionId}/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server1.sessionToken },
+      body: JSON.stringify({ input: '第一轮记忆代号 ORBIT-7788' }),
+    })
+    await waitForIdle(server1)
+
+    await fetch(`${server1.url}/api/sessions/${origSessionId}/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server1.sessionToken },
+      body: JSON.stringify({ input: '第二轮补充' }),
+    })
+    await waitForIdle(server1)
+    await server1.close()
+
+    // 2. 人为注入一个带未结算 write_file 的崩溃遗留会话文件，验证重启恢复规则
+    const crashRoundId = 'crash-round-write-99'
+    await writeFile(
+      join(root, 'runs', `2026-12-27T00-00-00Z-${crashRoundId}.jsonl`),
+      [
+        JSON.stringify({ formatVersion: 1, roundId: crashRoundId, seq: 1, at: '2026-12-27T00:00:00Z', type: 'round_started', input: '修改 app.ts', modelId: 'm' }),
+        JSON.stringify({
+          formatVersion: 1,
+          roundId: crashRoundId,
+          seq: 2,
+          at: '2026-12-27T00:00:01Z',
+          type: 'model_response',
+          requestId: `${crashRoundId}/request-1`,
+          response: {
+            finishReason: 'tool_calls',
+            message: { role: 'assistant', content: '', toolCalls: [{ id: 'cw1', name: 'write_file', arguments: { path: 'app.ts', content: 'x' } }] },
+          },
+        }),
+      ].join('\n') + '\n',
+    )
+    await writeFile(
+      join(root, 'runs', 'sessions', 'sess-crashed-write.json'),
+      JSON.stringify({
+        formatVersion: 1,
+        id: 'sess-crashed-write',
+        title: '崩溃测试会话',
+        createdAt: '2026-12-27T00:00:00.000Z',
+        updatedAt: '2026-12-27T00:00:01.000Z',
+        turns: [
+          {
+            id: 'turn-crashed-1',
+            sessionId: 'sess-crashed-write',
+            input: '修改 app.ts',
+            output: '',
+            status: 'running',
+            roundId: crashRoundId,
+            includedInContext: false,
+            startedAt: '2026-12-27T00:00:00.000Z',
+          },
+        ],
+        contextMessages: [],
+      }),
+    )
+
+    // 3. 第二次启动（同工作区）：历史会话完整还原 + 崩溃轮次自动标为 interrupted
+    const server2 = await boot(transport)
+    const state2 = await fetchJson<WorkbenchStateSnapshot>(`${server2.url}/api/state`)
+    expect(state2.recoveredInterruptedTurns).toBe(1)
+
+    const restoredDetail = await fetchJson<SessionDetail>(`${server2.url}/api/sessions/${origSessionId}`)
+    expect(restoredDetail.turns).toHaveLength(2)
+    expect(restoredDetail.contextTurnCount).toBe(2)
+
+    // 跨重启第 3 轮追问：模型收到的 messages 必须包含重启前的第一轮记忆代号！
+    await fetch(`${server2.url}/api/sessions/${origSessionId}/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server2.sessionToken },
+      body: JSON.stringify({ input: '第三轮追问' }),
+    })
+    await waitForIdle(server2)
+    expect(JSON.stringify(seenPayloads.at(-1)?.messages)).toContain('ORBIT-7788')
+
+    // 4. 分叉（Fork）在第一轮截止：新会话仅保留 1 轮上下文，不污染原会话
+    const forkRes = await fetch(`${server2.url}/api/sessions/${origSessionId}/fork`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server2.sessionToken },
+      body: JSON.stringify({ upToTurnId: restoredDetail.turns[0]!.id }),
+    })
+    expect(forkRes.status).toBe(201)
+    const forked = (await forkRes.json()) as SessionDetail
+    expect(forked.turns).toHaveLength(1)
+    expect(forked.contextTurnCount).toBe(1)
+    expect(forked.forkedFrom?.sessionId).toBe(origSessionId)
+
+    // 5. 未确认副作用直接调用 resume -> 强制 409；显式确认后 202 放行重试
+    const blockedResume = await fetch(
+      `${server2.url}/api/sessions/sess-crashed-write/turns/turn-crashed-1/resume`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server2.sessionToken },
+        body: JSON.stringify({ confirmSideEffectsChecked: false }),
+      },
+    )
+    expect(blockedResume.status).toBe(409)
+
+    const confirmedResume = await fetch(
+      `${server2.url}/api/sessions/sess-crashed-write/turns/turn-crashed-1/resume`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server2.sessionToken },
+        body: JSON.stringify({ confirmSideEffectsChecked: true }),
+      },
+    )
+    expect(confirmedResume.status).toBe(202)
+    await waitForIdle(server2)
+
+    // 6. 删除分叉会话后不可再访问
+    const delRes = await fetch(`${server2.url}/api/sessions/${forked.id}`, {
+      method: 'DELETE',
+      headers: { 'X-Harnevo-Token': server2.sessionToken },
+    })
+    expect(delRes.status).toBe(200)
+    expect((await fetch(`${server2.url}/api/sessions/${forked.id}`)).status).toBe(404)
+  })
 })

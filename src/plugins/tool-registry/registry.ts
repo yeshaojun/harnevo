@@ -11,6 +11,8 @@ import { Service, type Context } from 'cordis'
 import type { ToolCall, ToolDefinition, ToolResult, ToolRuntime } from '../../kernel/index.js'
 import type {
   RegisteredToolInfo,
+  ToolConcurrencyGuard,
+  ToolDefinitionFilter,
   ToolExecutionContext,
   ToolExecutionOutcome,
   ToolMiddleware,
@@ -69,7 +71,11 @@ function makeErrorResult(callId: string, output: string): ToolResult {
 export class ToolRegistry extends Service implements ToolRuntime {
   private readonly entries = new Map<string, InternalToolEntry>()
   private readonly middlewares = new Map<number, ToolMiddleware>()
+  private readonly definitionFilters = new Map<number, ToolDefinitionFilter>()
+  private readonly concurrencyGuards = new Map<number, ToolConcurrencyGuard>()
   private nextMiddlewareId = 1
+  private nextFilterId = 1
+  private nextGuardId = 1
   private readonly redactText: (text: string) => string
 
   constructor(ctx: Context, private readonly options: ToolRegistryOptions = {}) {
@@ -81,19 +87,36 @@ export class ToolRegistry extends Service implements ToolRuntime {
       return () => {
         this.entries.clear()
         this.middlewares.clear()
+        this.definitionFilters.clear()
+        this.concurrencyGuards.clear()
         this.options.onLifecycleLog?.('service:tools:disposed')
       }
     }, 'tool-registry:lifecycle')
   }
 
+  /** 判断某已注册条目是否通过全部可见性过滤器。 */
+  private isExposed(entry: InternalToolEntry): boolean {
+    if (!entry.active) return false
+    if (this.definitionFilters.size === 0) return true
+    const info: RegisteredToolInfo = {
+      ...entry.info,
+      definition: structuredClone(entry.info.definition),
+      active: entry.active,
+    }
+    for (const filter of this.definitionFilters.values()) {
+      if (!filter(info)) return false
+    }
+    return true
+  }
+
   /**
-   * 动态汇总当前所有对模型可见（eager 或已激活 deferred）的工具定义快照。
+   * 动态汇总当前所有对模型可见（eager 或已激活 deferred，且通过全部定义过滤器）的工具定义快照。
    * 每次返回深拷贝，防止模型适配器或外部调用方篡改注册表内 Schema。
    */
   get definitions(): readonly ToolDefinition[] {
     const result: ToolDefinition[] = []
     for (const entry of this.entries.values()) {
-      if (entry.active) {
+      if (this.isExposed(entry)) {
         result.push(structuredClone(entry.info.definition))
       }
     }
@@ -159,6 +182,37 @@ export class ToolRegistry extends Service implements ToolRuntime {
     }, `tool-registry.middleware(${id})`)
   }
 
+  /**
+   * 注册工具定义可见性过滤器，自动绑定调用方 Fiber 生命周期，卸载时自动摘除。
+   *
+   * Why: 权限模式切换需要按副作用等级即时增减对模型暴露的工具 Schema，
+   * 同时保持工具仍可被路由至权限中间件以产出精准的 `permission_denied` 审计错误码。
+   */
+  addDefinitionFilter(filter: ToolDefinitionFilter): () => void {
+    const id = this.nextFilterId++
+    return this.ctx.effect(() => {
+      this.definitionFilters.set(id, filter)
+      this.options.onLifecycleLog?.(`filter:${id}:registered`)
+      return () => {
+        this.definitionFilters.delete(id)
+        this.options.onLifecycleLog?.(`filter:${id}:unregistered`)
+      }
+    }, `tool-registry.filter(${id})`)
+  }
+
+  /**
+   * 注册并发安全治理守卫，绑定调用方 Fiber 生命周期，卸载时自动摘除。
+   */
+  addConcurrencyGuard(guard: ToolConcurrencyGuard): () => void {
+    const id = this.nextGuardId++
+    return this.ctx.effect(() => {
+      this.concurrencyGuards.set(id, guard)
+      return () => {
+        this.concurrencyGuards.delete(id)
+      }
+    }, `tool-registry.concurrency-guard(${id})`)
+  }
+
   /** 激活一个延迟加载（deferred）工具，使其进入后续模型请求的 `definitions` 并允许被路由调用。 */
   activate(name: string): boolean {
     const entry = this.entries.get(name)
@@ -209,6 +263,19 @@ export class ToolRegistry extends Service implements ToolRuntime {
     const entry = this.entries.get(call.name)
     if (!entry || !entry.active) return false
 
+    const info: RegisteredToolInfo = {
+      ...entry.info,
+      definition: structuredClone(entry.info.definition),
+      active: entry.active,
+    }
+    for (const guard of this.concurrencyGuards.values()) {
+      try {
+        if (!guard(info, call)) return false
+      } catch {
+        return false
+      }
+    }
+
     let parsedArgs: unknown = call.arguments
     if (entry.spec.validate) {
       try {
@@ -239,7 +306,7 @@ export class ToolRegistry extends Service implements ToolRuntime {
     const entry = this.entries.get(call.name)
     if (!entry || !entry.active) {
       const visibleNames = [...this.entries.values()]
-        .filter(item => item.active)
+        .filter(item => this.isExposed(item))
         .map(item => item.info.name)
       const hint = visibleNames.length > 0 ? ` (available: ${visibleNames.join(', ')})` : ''
       return makeErrorResult(call.id, `unknown_tool${hint}`)

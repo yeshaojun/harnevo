@@ -100,4 +100,41 @@ describe('plugins/tool-read-file', () => {
 
     await registryFiber.dispose()
   })
+
+  it('streams past the old 64 KiB boundary to read deep offsets in large files and truncates ultra-long single lines', async () => {
+    const ctx = new Context()
+    const registryFiber = ctx.use(ToolRegistry)
+    const registry = await registryFiber
+    const pluginFiber = ctx.use(createReadFilePlugin({ workspaceRoot: rootDir }))
+    await pluginFiber
+
+    try {
+      // 构造 >150 KiB 的 2500 行大文件，验证能够准确读取第 2400 行（远超 64 KiB 字节偏移）
+      const bigLines = Array.from({ length: 2500 }, (_, i) => `LINE_${String(i + 1).padStart(4, '0')}_PAYLOAD_${'x'.repeat(55)}`)
+      await writeFile(join(rootDir, 'large.ts'), bigLines.join('\n') + '\n')
+
+      const deep = await registry.execute(
+        { id: 'big-1', name: 'read_file', arguments: { path: 'large.ts', offset: 2400, limit: 5 } },
+        new AbortController().signal,
+        8192,
+      )
+      expect(deep.status).toBe('success')
+      expect(deep.output).toContain('2400 | LINE_2400_PAYLOAD_')
+      expect(deep.output).toContain('2404 | LINE_2404_PAYLOAD_')
+      expect(deep.output).toContain('pass offset=2405 to continue')
+
+      // 超长单行应被单行截断，不挤掉后续正常行
+      await writeFile(join(rootDir, 'minified.js'), `${'a'.repeat(3000)}\nSECOND_LINE_VISIBLE\n`)
+      const minRes = await registry.execute(
+        { id: 'min-1', name: 'read_file', arguments: { path: 'minified.js', offset: 1, limit: 10 } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(minRes.status).toBe('success')
+      expect(minRes.output).toContain('[line truncated:')
+      expect(minRes.output).toContain('2 | SECOND_LINE_VISIBLE')
+    } finally {
+      await registryFiber.dispose()
+    }
+  })
 })

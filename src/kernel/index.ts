@@ -20,6 +20,7 @@ export type {
   ModelContinuation,
   ModelRequest,
   ModelResponse,
+  ModelStreamDelta,
   ModelUsage,
   PreparedModelCall,
   ThinkingMode,
@@ -29,4 +30,5 @@ export type {
   ToolRuntime,
   TrajectoryObserver,
 } from './loop-types.js'
+export { assertPairedHistory } from './limits.js'
 export { runLoop } from './loop.js'

@@ -6,9 +6,38 @@
  */
 
 import { basename, join, resolve } from 'node:path'
+import {
+  compareEvalRuns,
+  listEvalRuns,
+  readEvalRun,
+  readEvalTrialTrace,
+  type EvalComparison,
+  type EvalRunListItem,
+  type EvalRunSummary,
+} from '../eval/index.js'
 import type { LoopTraceRecord, Message } from '../kernel/index.js'
-import { createCodingRuntime } from '../recipes/coding/index.js'
-import { createReadonlyRuntime, type HarnessMode, type ReadonlyRecipeOptions, type ReadonlyRuntime } from '../recipes/read-only/index.js'
+import type { ContextSnapshotStats, ContextStrategy } from '../plugins/context-managed/index.js'
+import type {
+  ApprovalDecision,
+  ApprovalRequest,
+  ApprovalResolution,
+  PermissionMode,
+} from '../plugins/permission/index.js'
+import { createTextRedactor } from '../plugins/redaction/index.js'
+import {
+  FileStateStore,
+  STATE_STORE_FORMAT_VERSION,
+  type PersistedSession,
+  type SessionForkOrigin,
+} from '../plugins/state-store/index.js'
+import {
+  createUnifiedRuntime,
+  fromLegacyHarnessMode,
+  toLegacyHarnessMode,
+  type HarnessMode,
+  type UnifiedRecipeOptions,
+  type UnifiedRuntime,
+} from '../recipes/unified/index.js'
 import { listDiskTraces, readDiskTrace, summarizeTraceRecords } from './trace-store.js'
 import type {
   ActiveRunSnapshot,
@@ -33,6 +62,7 @@ interface MutableSession {
   /** 仅保存已成功完成的 user/assistant 问答对，用于显式传入后续同会话上下文。 */
   contextMessages: Message[]
   lastRoundId?: string
+  forkedFrom?: SessionForkOrigin
 }
 
 interface LiveTraceBuffer {
@@ -46,10 +76,19 @@ interface LiveTraceBuffer {
 /** 会话管理器构造参数。 */
 export interface SessionManagerOptions {
   readonly mode?: HarnessMode
+  readonly permissionMode?: PermissionMode
+  readonly contextStrategy?: ContextStrategy
   readonly workspaceRoot?: string
   readonly runsDirectory?: string
-  readonly createRuntime?: (options: ReadonlyRecipeOptions) => Promise<ReadonlyRuntime>
-  readonly recipeOptions?: ReadonlyRecipeOptions
+  readonly createRuntime?: (options: UnifiedRecipeOptions) => Promise<UnifiedRuntime>
+  readonly recipeOptions?: UnifiedRecipeOptions
+}
+
+interface PendingApprovalEntry {
+  readonly request: ApprovalRequest
+  readonly resolve: (resolution: ApprovalResolution) => void
+  readonly reject: (error: Error) => void
+  readonly cleanup: () => void
 }
 
 /** 提取脱敏后的单次工具调用关键目标摘要（仅用于阶段 Loading 展示）。 */
@@ -92,11 +131,19 @@ function formatTurnHint(stopReason: string, detail?: string): string | undefined
  * 使 HTTP 层只负责鉴权与路由，且行为测试可直接覆盖无网络与含网络两层契约。
  */
 export class WorkbenchSessionManager {
-  readonly mode: HarnessMode
   readonly workspaceRoot: string
   readonly runsDirectory: string
+  readonly evalsDirectory: string
+  readonly sessionsDirectory: string
 
-  private runtime: ReadonlyRuntime | null = null
+  private readonly stateStore: FileStateStore
+  private persistChain: Promise<void> = Promise.resolve()
+  private recoveredInterruptedTurns = 0
+  private corruptedSessionFiles: string[] = []
+  private currentPermissionMode: PermissionMode
+  private readonly contextStrategy: ContextStrategy
+  private lastContextStats: ContextSnapshotStats | null = null
+  private runtime: UnifiedRuntime | null = null
   private runtimeError: string | undefined
   private readonly sessions = new Map<string, MutableSession>()
   private readonly liveTraces = new Map<string, LiveTraceBuffer>()
@@ -108,24 +155,55 @@ export class WorkbenchSessionManager {
   private activeController: AbortController | null = null
   private activeRunPromise: Promise<void> | null = null
   private activeTraceFileName: string | undefined
+  private pendingApproval: PendingApprovalEntry | null = null
   private disposed = false
 
   constructor(private readonly options: SessionManagerOptions = {}) {
-    this.mode = options.mode ?? 'read-only'
+    this.currentPermissionMode =
+      options.permissionMode ?? (options.mode ? fromLegacyHarnessMode(options.mode) : 'ask')
+    this.contextStrategy = options.contextStrategy ?? options.recipeOptions?.contextStrategy ?? 'managed'
     this.workspaceRoot = resolve(options.workspaceRoot ?? process.cwd())
     this.runsDirectory = resolve(options.runsDirectory ?? join(this.workspaceRoot, 'runs'))
+    this.evalsDirectory = join(this.runsDirectory, 'evals')
+    this.sessionsDirectory = join(this.runsDirectory, 'sessions')
+    const secretHints = [
+      options.recipeOptions?.model?.apiKey,
+      process.env.HARNEVO_MODEL_API_KEY,
+    ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    this.stateStore = new FileStateStore({
+      directory: this.sessionsDirectory,
+      redactText: createTextRedactor(secretHints),
+    })
   }
 
-  /** 初始化底层 Runtime；配置缺失时记录可读错误但不阻止查看历史轨迹。 */
+  get mode(): HarnessMode {
+    return toLegacyHarnessMode(this.permissionMode)
+  }
+
+  get permissionMode(): PermissionMode {
+    return this.runtime?.permissionMode ?? this.currentPermissionMode
+  }
+
+  /** 初始化底层统一 Runtime；配置缺失时记录可读错误但不阻止查看历史轨迹。 */
   async initialize(): Promise<void> {
-    const factory =
-      this.options.createRuntime ??
-      (this.mode === 'coding' ? createCodingRuntime : createReadonlyRuntime)
+    const factory = this.options.createRuntime ?? createUnifiedRuntime
     try {
       this.runtime = await factory({
         ...this.options.recipeOptions,
+        permissionMode: this.currentPermissionMode,
+        contextStrategy: this.contextStrategy,
         workspaceRoot: this.workspaceRoot,
         runsDirectory: this.runsDirectory,
+        approvalHandler: (request, signal) => this.handleApprovalRequest(request, signal),
+        onContextSnapshot: (stats) => {
+          this.lastContextStats = stats
+          this.publish({ type: 'context_stats', stats })
+          this.options.recipeOptions?.onContextSnapshot?.(stats)
+        },
+        onTextDelta: (delta) => {
+          this.handleTextDelta(delta)
+          this.options.recipeOptions?.onTextDelta?.(delta)
+        },
         onTracePath: (filePath) => {
           this.activeTraceFileName = basename(filePath)
           this.options.recipeOptions?.onTracePath?.(filePath)
@@ -140,17 +218,43 @@ export class WorkbenchSessionManager {
       this.runtime = null
       this.runtimeError = error instanceof Error ? error.message : '运行时初始化失败，请检查工作区 .env 配置。'
     }
-    // 启动时默认创建一个干净的初始会话，打开页面即可直接开始对话。
+    // 从磁盘恢复历史持久化会话并对崩溃遗留的 running 轮次执行副作用核对
+    const loaded = await this.stateStore.loadAndRecover(this.runsDirectory)
+    this.recoveredInterruptedTurns = loaded.recoveredInterruptedTurns
+    this.corruptedSessionFiles = [...loaded.corruptedFiles]
+    for (const persisted of loaded.sessions) {
+      this.sessions.set(persisted.id, {
+        id: persisted.id,
+        title: persisted.title,
+        createdAt: persisted.createdAt,
+        updatedAt: persisted.updatedAt,
+        turns: persisted.turns.map(t => ({ ...t })),
+        contextMessages: structuredClone([...persisted.contextMessages]),
+        ...(persisted.lastRoundId ? { lastRoundId: persisted.lastRoundId } : {}),
+        ...(persisted.forkedFrom ? { forkedFrom: { ...persisted.forkedFrom } } : {}),
+      })
+    }
+    // 仅在无任何历史持久化会话时创建初始空白对话（有历史时默认载入最近一次会话）。
     if (this.sessions.size === 0) {
       this.createSession()
+      await this.flushPersistence()
     }
   }
 
   /** 读取当前工作台状态快照。 */
   async getState(): Promise<WorkbenchStateSnapshot> {
-    const traces = await this.listTraces()
+    const [traces, evals] = await Promise.all([
+      this.listTraces(),
+      this.listEvals(),
+    ])
+    const permissionMode = this.permissionMode
     return {
-      mode: this.runtime?.mode ?? this.mode,
+      mode: toLegacyHarnessMode(permissionMode),
+      permissionMode,
+      contextStrategy: this.runtime?.contextStrategy ?? this.contextStrategy,
+      contextStats: this.lastContextStats ? { ...this.lastContextStats } : null,
+      sessionGrants: this.runtime ? [...this.runtime.listSessionGrants()] : [],
+      pendingApproval: this.pendingApproval ? { ...this.pendingApproval.request } : null,
       toolNames: this.runtime ? [...this.runtime.toolNames] : [],
       workspaceName: basename(this.workspaceRoot) || this.workspaceRoot,
       workspaceRoot: this.workspaceRoot,
@@ -161,10 +265,164 @@ export class WorkbenchSessionManager {
       ...(this.runtime?.budget ? { budget: this.runtime.budget } : {}),
       activeRun: this.activeRun ? { ...this.activeRun } : null,
       traceCount: traces.length,
+      evalCount: evals.length,
+      recoveredInterruptedTurns: this.recoveredInterruptedTurns,
+      corruptedSessionFiles: [...this.corruptedSessionFiles],
     }
   }
 
-  /** 新建一个空白会话。 */
+  /** 空闲时切换权限模式（无需重启进程，同时清空旧会话授权并广播 SSE）。 */
+  setPermissionMode(nextMode: PermissionMode):
+    | {
+        ok: true
+        mode: HarnessMode
+        permissionMode: PermissionMode
+        toolNames: readonly string[]
+        budget?: WorkbenchStateSnapshot['budget']
+        sessionGrants: readonly string[]
+      }
+    | { ok: false; statusCode: number; code: string; message: string } {
+    if (this.disposed) {
+      return { ok: false, statusCode: 503, code: 'server_closing', message: '服务正在关闭，无法切换权限模式。' }
+    }
+    if (this.activeRun || this.activeController) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'run_in_progress',
+        message: '任务执行期间禁止切换权限模式，请等待完成或先点击停止。',
+      }
+    }
+    this.currentPermissionMode = nextMode
+    if (this.runtime) {
+      this.runtime.setPermissionMode(nextMode)
+    }
+    const mode = toLegacyHarnessMode(nextMode)
+    const toolNames = this.runtime ? [...this.runtime.toolNames] : []
+    const budget = this.runtime?.budget
+    const sessionGrants = this.runtime ? [...this.runtime.listSessionGrants()] : []
+    this.publish({
+      type: 'permission_changed',
+      mode,
+      permissionMode: nextMode,
+      toolNames,
+      ...(budget ? { budget } : {}),
+      sessionGrants,
+    })
+    return { ok: true, mode, permissionMode: nextMode, toolNames, ...(budget ? { budget } : {}), sessionGrants }
+  }
+
+  /** 清空全部本会话免审批授权。 */
+  clearSessionGrants(): { sessionGrants: readonly string[] } {
+    this.runtime?.clearSessionGrants()
+    const permissionMode = this.permissionMode
+    const mode = toLegacyHarnessMode(permissionMode)
+    const toolNames = this.runtime ? [...this.runtime.toolNames] : []
+    const budget = this.runtime?.budget
+    this.publish({
+      type: 'permission_changed',
+      mode,
+      permissionMode,
+      toolNames,
+      ...(budget ? { budget } : {}),
+      sessionGrants: [],
+    })
+    return { sessionGrants: [] }
+  }
+
+  /** 提交人工审批裁决，唤醒挂起的工具中间件继续执行或安全拒绝。 */
+  resolveApproval(
+    requestId: string,
+    decision: ApprovalDecision,
+    reason?: string,
+  ):
+    | { ok: true; requestId: string; decision: ApprovalDecision }
+    | { ok: false; statusCode: number; code: string; message: string } {
+    const entry = this.pendingApproval
+    if (!entry || entry.request.id !== requestId) {
+      return { ok: false, statusCode: 404, code: 'approval_not_found', message: '待审批请求不存在或已过期。' }
+    }
+    this.pendingApproval = null
+    entry.cleanup()
+
+    if (this.activeRun && !this.activeRun.stopping) {
+      this.activeRun = {
+        ...this.activeRun,
+        stage: 'tool_executing',
+        stageLabel:
+          decision === 'deny'
+            ? `已拒绝 ${entry.request.toolName}，正在通知模型…`
+            : `已放行 ${entry.request.toolName}，正在执行工具…`,
+      }
+    }
+
+    // 预估更新后的会话授权列表（allow_session 会在中间件恢复后写入，此处立即同步给 UI）
+    const currentGrants = new Set(this.runtime ? this.runtime.listSessionGrants() : [])
+    if (decision === 'allow_session') {
+      currentGrants.add(entry.request.toolName)
+    }
+
+    this.publish({
+      type: 'approval_resolved',
+      requestId,
+      decision,
+      sessionGrants: [...currentGrants],
+      activeRun: this.activeRun ? { ...this.activeRun } : null,
+    })
+
+    entry.resolve({ decision, ...(reason ? { reason } : {}) })
+    return { ok: true, requestId, decision }
+  }
+
+  /** 挂起等待前端用户的人工审批裁决，严格响应 AbortSignal 取消与服务销毁。 */
+  private handleApprovalRequest(request: ApprovalRequest, signal: AbortSignal): Promise<ApprovalResolution> {
+    if (signal.aborted || this.disposed) {
+      return Promise.reject(new Error('approval_aborted'))
+    }
+    return new Promise<ApprovalResolution>((resolveApproval, rejectApproval) => {
+      const onAbort = () => {
+        if (this.pendingApproval?.request.id === request.id) {
+          this.pendingApproval = null
+        }
+        this.publish({
+          type: 'approval_resolved',
+          requestId: request.id,
+          decision: 'cancelled',
+          sessionGrants: this.runtime ? [...this.runtime.listSessionGrants()] : [],
+          activeRun: this.activeRun ? { ...this.activeRun } : null,
+        })
+        rejectApproval(new Error('approval_aborted'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort)
+      }
+
+      this.pendingApproval = {
+        request,
+        resolve: resolveApproval,
+        reject: rejectApproval,
+        cleanup,
+      }
+
+      if (this.activeRun && !this.activeRun.stopping) {
+        this.activeRun = {
+          ...this.activeRun,
+          stage: 'awaiting_approval',
+          stageLabel: `等待人工审批 · ${request.toolName}`,
+          activeToolName: request.toolName,
+        }
+      }
+
+      this.publish({
+        type: 'approval_required',
+        request: { ...request },
+        activeRun: this.activeRun ? { ...this.activeRun } : null,
+      })
+    })
+  }
+
+  /** 新建一个空白会话并异步原子落盘。 */
   createSession(title?: string): SessionDetail {
     const now = new Date().toISOString()
     const session: MutableSession = {
@@ -176,7 +434,119 @@ export class WorkbenchSessionManager {
       contextMessages: [],
     }
     this.sessions.set(session.id, session)
+    this.schedulePersist(session)
     return this.toSessionDetail(session)
+  }
+
+  /**
+   * 从现有会话分叉出一条全新独立会话（可精确指定截止轮次 `upToTurnId`）。
+   * 仅复制截止轮次及之前的轮次与对应已完成多轮上下文，不修改原会话。
+   */
+  forkSession(
+    sourceSessionId: string,
+    options: { readonly upToTurnId?: string; readonly title?: string } = {},
+  ):
+    | { ok: true; session: SessionDetail }
+    | { ok: false; statusCode: number; code: string; message: string } {
+    const source = this.sessions.get(sourceSessionId)
+    if (!source) {
+      return { ok: false, statusCode: 404, code: 'session_not_found', message: '源会话不存在。' }
+    }
+    let sliceEnd = source.turns.length
+    if (options.upToTurnId) {
+      const idx = source.turns.findIndex(t => t.id === options.upToTurnId)
+      if (idx < 0) {
+        return { ok: false, statusCode: 404, code: 'turn_not_found', message: '指定的分叉轮次不存在。' }
+      }
+      sliceEnd = idx + 1
+    }
+
+    const now = new Date().toISOString()
+    const newId = crypto.randomUUID()
+    const slicedTurns = source.turns.slice(0, sliceEnd).map(t => ({ ...t, sessionId: newId }))
+    const contextMessages: Message[] = []
+    for (const turn of slicedTurns) {
+      if (turn.includedInContext && turn.status === 'completed' && turn.output.trim()) {
+        contextMessages.push(
+          { role: 'user', content: turn.input },
+          { role: 'assistant', content: turn.output, toolCalls: [] },
+        )
+      }
+    }
+    const lastRoundId = [...slicedTurns].reverse().find(t => Boolean(t.roundId))?.roundId
+    const forked: MutableSession = {
+      id: newId,
+      title: options.title?.trim() || `${source.title} (分支)`,
+      createdAt: now,
+      updatedAt: now,
+      turns: slicedTurns,
+      contextMessages,
+      ...(lastRoundId ? { lastRoundId } : {}),
+      forkedFrom: {
+        sessionId: source.id,
+        ...(options.upToTurnId ? { upToTurnId: options.upToTurnId } : {}),
+      },
+    }
+    this.sessions.set(forked.id, forked)
+    this.schedulePersist(forked)
+    return { ok: true, session: this.toSessionDetail(forked) }
+  }
+
+  /** 安全删除会话（内存 + 磁盘文件）；运行中的会话禁止删除。 */
+  async deleteSession(
+    sessionId: string,
+  ): Promise<
+    | { ok: true; deletedId: string; remainingCount: number }
+    | { ok: false; statusCode: number; code: string; message: string }
+  > {
+    if (!this.sessions.has(sessionId)) {
+      return { ok: false, statusCode: 404, code: 'session_not_found', message: '目标会话不存在。' }
+    }
+    if (this.activeRun?.sessionId === sessionId) {
+      return { ok: false, statusCode: 409, code: 'run_in_progress', message: '当前会话有任务正在执行，请先停止后再删除。' }
+    }
+    this.sessions.delete(sessionId)
+    await this.flushPersistence()
+    await this.stateStore.delete(sessionId)
+    if (this.sessions.size === 0) {
+      this.createSession()
+      await this.flushPersistence()
+    }
+    return { ok: true, deletedId: sessionId, remainingCount: this.sessions.size }
+  }
+
+  /**
+   * 显式恢复/重试某个中断（或已停止/失败）的轮次。
+   * 安全底线（AGENTS.md §5 & §6）：若该轮存在未核实的写/执行副作用且未传 `confirmSideEffectsChecked: true`，
+   * 强制拒绝并返回 `409 side_effects_unverified`，绝不静默重放有副作用的操作。
+   */
+  resumeTurn(
+    sessionId: string,
+    turnId: string,
+    options: { readonly confirmSideEffectsChecked?: boolean } = {},
+  ):
+    | { ok: true; turn: ChatTurn; activeRun: ActiveRunSnapshot }
+    | { ok: false; statusCode: number; code: string; message: string } {
+    const session = this.sessions.get(sessionId)
+    if (!session) {
+      return { ok: false, statusCode: 404, code: 'session_not_found', message: '目标会话不存在。' }
+    }
+    const target = session.turns.find(t => t.id === turnId)
+    if (!target) {
+      return { ok: false, statusCode: 404, code: 'turn_not_found', message: '目标轮次不存在。' }
+    }
+    if (target.status === 'running') {
+      return { ok: false, statusCode: 409, code: 'turn_already_running', message: '该轮次正在执行中。' }
+    }
+    if (target.recovery?.hasUnverifiedSideEffects && !options.confirmSideEffectsChecked) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'side_effects_unverified',
+        message: '检测到该中断轮次存在未核实的写/执行副作用，请先核对工作区状态并显式确认后再重试。',
+      }
+    }
+    return this.submitPrompt(sessionId, target.input)
   }
 
   /** 列出全部进程内会话（按最近更新时间倒序）。 */
@@ -268,6 +638,7 @@ export class WorkbenchSessionManager {
       startedAt: now,
     }
     session.turns.push(turn)
+    this.schedulePersist(session)
 
     const controller = new AbortController()
     this.activeController = controller
@@ -340,6 +711,7 @@ export class WorkbenchSessionManager {
 
         this.activeRun = null
         this.activeController = null
+        this.schedulePersist(session)
 
         this.publish({
           type: 'run_finished',
@@ -365,6 +737,7 @@ export class WorkbenchSessionManager {
         session.updatedAt = finishedAt
         this.activeRun = null
         this.activeController = null
+        this.schedulePersist(session)
 
         this.publish({
           type: 'run_finished',
@@ -424,21 +797,109 @@ export class WorkbenchSessionManager {
     return readDiskTrace(this.runsDirectory, roundId)
   }
 
-  /** 安全销毁：先取消在途运行并等待轨迹排空，再关闭底层 Cordis Runtime。 */
+  /** 只读列出 runs/evals/ 下的全部历史评测运行摘要。 */
+  async listEvals(): Promise<EvalRunListItem[]> {
+    return listEvalRuns(this.evalsDirectory)
+  }
+
+  /** 只读获取单次评测完整详情（防路径穿越）。 */
+  async getEvalRun(runId: string): Promise<EvalRunSummary | null> {
+    return readEvalRun(this.evalsDirectory, runId)
+  }
+
+  /** 只读对比两次评测运行（Baseline vs Candidate）。 */
+  async compareEvals(baselineRunId: string, candidateRunId: string): Promise<EvalComparison | null> {
+    const [baseline, candidate] = await Promise.all([
+      readEvalRun(this.evalsDirectory, baselineRunId),
+      readEvalRun(this.evalsDirectory, candidateRunId),
+    ])
+    if (!baseline || !candidate) return null
+    return compareEvalRuns(baseline, candidate)
+  }
+
+  /** 只读加载某次评测中单条 Trial 的脱敏轨迹，复用白盒轨迹面板展示格式。 */
+  async getEvalTrialTrace(runId: string, roundId: string): Promise<TraceRoundDetail | null> {
+    const payload = await readEvalTrialTrace(this.evalsDirectory, runId, roundId)
+    if (!payload) return null
+    const summary = summarizeTraceRecords(payload.roundId, payload.records, {
+      source: 'disk',
+      malformedLines: payload.malformedLines,
+      fileName: payload.fileName,
+    })
+    return { summary, records: payload.records }
+  }
+
+  /** 安全销毁：先取消在途运行与挂起审批并等待轨迹排空，再关闭底层 Cordis Runtime。 */
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    if (this.pendingApproval) {
+      const pending = this.pendingApproval
+      this.pendingApproval = null
+      pending.cleanup()
+      pending.reject(new Error('server_disposed'))
+    }
     if (this.activeController) {
       this.activeController.abort()
     }
     if (this.activeRunPromise) {
       await this.activeRunPromise.catch(() => {})
     }
+    await this.flushPersistence()
     if (this.runtime) {
       await this.runtime.dispose()
       this.runtime = null
     }
     this.listeners.clear()
+  }
+
+  /** 将当前会话快照排入串行原子落盘队列，防止并发写同一会话文件。 */
+  private schedulePersist(session: MutableSession): void {
+    const snapshot: PersistedSession = {
+      formatVersion: STATE_STORE_FORMAT_VERSION,
+      id: session.id,
+      title: session.title,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      permissionMode: this.permissionMode,
+      ...(session.lastRoundId ? { lastRoundId: session.lastRoundId } : {}),
+      ...(session.forkedFrom ? { forkedFrom: { ...session.forkedFrom } } : {}),
+      turns: session.turns.map(t => ({ ...t })),
+      contextMessages: structuredClone(session.contextMessages),
+    }
+    this.persistChain = this.persistChain
+      .then(() => this.stateStore.save(snapshot))
+      .catch(() => {
+        // 持久化异常不撕裂主执行循环；下次保存或重启时按原子快照自愈
+      })
+  }
+
+  /** 等待所有待落盘的会话快照全部安全写入磁盘。 */
+  async flushPersistence(): Promise<void> {
+    await this.persistChain.catch(() => {})
+  }
+
+  /** 处理脱敏后的模型流式正文增量并实时推送给前端。 */
+  private handleTextDelta(delta: string): void {
+    if (!delta || !this.activeRun || this.activeRun.stopping) return
+    const nextStreaming = `${this.activeRun.streamingText ?? ''}${delta}`
+    this.activeRun = {
+      ...this.activeRun,
+      streamingText: nextStreaming,
+    }
+    const session = this.sessions.get(this.activeRun.sessionId)
+    if (session) {
+      const idx = session.turns.findIndex(item => item.id === this.activeRun!.turnId)
+      if (idx >= 0) {
+        session.turns[idx] = { ...session.turns[idx]!, output: nextStreaming }
+      }
+    }
+    this.publish({
+      type: 'text_delta',
+      sessionId: this.activeRun.sessionId,
+      turnId: this.activeRun.turnId,
+      delta,
+    })
   }
 
   /** 处理来自 JsonlTrace 的已落盘、已脱敏轨迹事件并实时推进阶段展示。 */
@@ -470,6 +931,7 @@ export class WorkbenchSessionManager {
           const idx = session.turns.indexOf(turn)
           session.turns[idx] = { ...turn, roundId: record.roundId }
           session.lastRoundId = record.roundId
+          this.schedulePersist(session)
         }
       }
 
@@ -506,6 +968,7 @@ export class WorkbenchSessionManager {
         stageLabel: `第 ${stepCount} 步 · 模型推理中${this.runtime?.thinking === 'enabled' ? '（已启用原生思考）' : ''}…`,
         activeToolName: undefined,
         activeToolPath: undefined,
+        streamingText: '',
       }
     }
     if (record.type === 'model_response') {
@@ -554,7 +1017,12 @@ export class WorkbenchSessionManager {
       | Omit<Extract<WorkbenchStreamEvent, { type: 'run_started' }>, 'id' | 'at'>
       | Omit<Extract<WorkbenchStreamEvent, { type: 'run_stage' }>, 'id' | 'at'>
       | Omit<Extract<WorkbenchStreamEvent, { type: 'trace_record' }>, 'id' | 'at'>
-      | Omit<Extract<WorkbenchStreamEvent, { type: 'run_finished' }>, 'id' | 'at'>,
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'run_finished' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'permission_changed' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'approval_required' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'approval_resolved' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'context_stats' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'text_delta' }>, 'id' | 'at'>,
   ): void {
     const event = {
       ...payload,
@@ -575,6 +1043,7 @@ export class WorkbenchSessionManager {
   }
 
   private toSessionSummary(session: MutableSession): SessionSummary {
+    const hasInterruptedTurn = session.turns.some(t => t.status === 'interrupted')
     return {
       id: session.id,
       title: session.title,
@@ -583,6 +1052,8 @@ export class WorkbenchSessionManager {
       turnCount: session.turns.length,
       contextTurnCount: Math.floor(session.contextMessages.length / 2),
       ...(session.lastRoundId ? { lastRoundId: session.lastRoundId } : {}),
+      ...(hasInterruptedTurn ? { hasInterruptedTurn: true } : {}),
+      ...(session.forkedFrom ? { forkedFrom: { ...session.forkedFrom } } : {}),
     }
   }
 

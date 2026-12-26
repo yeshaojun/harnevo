@@ -1,16 +1,34 @@
 /**
- * CLI 执行器（支持默认本地网页工作台、终端交互 REPL 与单次命令）。
+ * CLI 执行器（支持统一本地网页工作台、终端交互 REPL 含动态权限切换与审批、以及单次命令）。
  *
- * 职责：连接终端 I/O、本地 Web 工作台与只读问答 Recipe，确保每次运行结束后及收到 SIGINT/SIGTERM 时
+ * 职责：连接终端 I/O、本地 Web 工作台与统一运行时 Recipe，确保每次运行结束后及收到 SIGINT/SIGTERM 时
  * 都完整执行安全停机与 Cordis 级联 `dispose()`，不残留悬挂资源。
- * 边界与依赖方向：仅通过公开出口依赖 `kernel`、`recipes/read-only` 与 `web`。
+ * 边界与依赖方向：仅通过公开出口依赖 `kernel`、`plugins/permission`、`recipes/unified` 与 `web`。
  */
 
 import { spawn } from 'node:child_process'
-import { createInterface } from 'node:readline/promises'
-import type { HarnessRuntime, LoopResult } from '../kernel/index.js'
-import { createCodingRuntime } from '../recipes/coding/index.js'
-import { createReadonlyRuntime, type HarnessMode } from '../recipes/read-only/index.js'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import type { HarnessRuntime, LoopResult, Message } from '../kernel/index.js'
+import type { ContextStrategy } from '../plugins/context-managed/index.js'
+import {
+  formatPermissionModeLabel,
+  normalizePermissionMode,
+  type ApprovalRequest,
+  type ApprovalResolution,
+  type PermissionMode,
+} from '../plugins/permission/index.js'
+import {
+  FileStateStore,
+  STATE_STORE_FORMAT_VERSION,
+  type PersistedSession,
+  type PersistedTurn,
+} from '../plugins/state-store/index.js'
+import {
+  createUnifiedRuntime,
+  type HarnessMode,
+  type UnifiedRuntime,
+} from '../recipes/unified/index.js'
 import { startWorkbenchServer, type WorkbenchServer, type WorkbenchServerOptions } from '../web/index.js'
 import { formatCliUsage, parseCliArgs } from './args.js'
 
@@ -18,7 +36,12 @@ import { formatCliUsage, parseCliArgs } from './args.js'
 export interface CliDeps {
   writeOut?: (line: string) => void
   writeErr?: (line: string) => void
-  createRuntime?: (onLifecycleLog: (msg: string) => void, mode?: HarnessMode) => Promise<HarnessRuntime>
+  createRuntime?: (
+    onLifecycleLog: (msg: string) => void,
+    mode?: HarnessMode,
+    permissionMode?: PermissionMode,
+    contextStrategy?: ContextStrategy,
+  ) => Promise<HarnessRuntime>
   startWorkbench?: (options: WorkbenchServerOptions) => Promise<WorkbenchServer>
   openBrowser?: (url: string) => Promise<boolean>
   workspaceRoot?: string
@@ -26,6 +49,14 @@ export interface CliDeps {
   output?: NodeJS.WritableStream
   registerSigint?: (handler: () => void) => () => void
   registerSigterm?: (handler: () => void) => () => void
+}
+
+/** 运行时类型守卫：判断是否具备统一运行时的动态权限控制能力（便于兼容探针替身）。 */
+function isUnifiedRuntime(runtime: HarnessRuntime): runtime is UnifiedRuntime {
+  return (
+    typeof (runtime as Partial<UnifiedRuntime>).setPermissionMode === 'function' &&
+    typeof (runtime as Partial<UnifiedRuntime>).setApprovalHandler === 'function'
+  )
 }
 
 /** 跨平台尝试使用系统默认浏览器打开本地 URL；失败时返回 false 交由终端提示手动访问。 */
@@ -48,6 +79,18 @@ function defaultOpenBrowser(url: string): Promise<boolean> {
   })
 }
 
+/** 解析 REPL 审批回复（y=允许一次 / a=本会话放行 / n=拒绝）。 */
+function parseReplApprovalInput(raw: string): ApprovalResolution {
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === 'y' || normalized === 'yes') {
+    return { decision: 'allow_once' }
+  }
+  if (normalized === 'a' || normalized === 'all' || normalized === 'always') {
+    return { decision: 'allow_session' }
+  }
+  return { decision: 'deny', reason: normalized && normalized !== 'n' && normalized !== 'no' ? normalized : '终端用户拒绝' }
+}
+
 /**
  * 运行 Harnevo CLI 并返回进程退出码（0 表示正常结束，非 0 表示参数或执行错误）。
  */
@@ -55,14 +98,25 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
   const writeOut = deps.writeOut ?? ((line: string) => process.stdout.write(`${line}\n`))
   const writeErr = deps.writeErr ?? ((line: string) => process.stderr.write(`${line}\n`))
   const workspaceRoot = deps.workspaceRoot ?? process.cwd()
+  let streamedInCurrentRun = false
   const createRuntime =
     deps.createRuntime ??
-    ((_onLifecycleLog: (msg: string) => void, mode: HarnessMode = 'read-only') => {
-      const factory = mode === 'coding' ? createCodingRuntime : createReadonlyRuntime
-      return factory({
+    ((
+      _onLifecycleLog: (msg: string) => void,
+      _mode: HarnessMode = 'coding',
+      permissionMode: PermissionMode = 'ask',
+      contextStrategy: ContextStrategy = 'managed',
+    ) => {
+      return createUnifiedRuntime({
+        permissionMode,
+        contextStrategy,
         workspaceRoot,
         onProgress: message => writeOut(`[progress] ${message}`),
         onTracePath: path => writeOut(`[trace] ${path}`),
+        onTextDelta: (delta) => {
+          streamedInCurrentRun = true
+          ;(deps.output ?? process.stdout).write(delta)
+        },
       })
     })
   const startWorkbench = deps.startWorkbench ?? startWorkbenchServer
@@ -96,12 +150,14 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     return 1
   }
 
-  // 默认模式：启动本地 Web 聊天与轨迹工作台
+  // 默认模式：启动统一本地 Web 聊天、权限治理与轨迹工作台
   if (parsed.mode === 'web') {
     let server: WorkbenchServer
     try {
       server = await startWorkbench({
         mode: parsed.harnessMode,
+        permissionMode: parsed.permissionMode,
+        ...(parsed.contextStrategy ? { contextStrategy: parsed.contextStrategy } : {}),
         workspaceRoot,
         ...(parsed.port !== undefined ? { port: parsed.port } : {}),
       })
@@ -111,12 +167,14 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     }
 
     const state = await server.getState()
+    const effectivePermission = state.permissionMode ?? parsed.permissionMode
     writeOut('')
-    writeOut('  Harnevo Observatory · 本地聊天与白盒轨迹工作台')
+    writeOut('  Harnevo Observatory · 统一本地聊天、权限治理与白盒轨迹工作台')
     writeOut(`  访问地址:  ${server.url}`)
     writeOut(`  工作目录:  ${state.workspaceRoot}`)
-    writeOut(`  运行模式:  ${state.mode}${state.toolNames.length ? `（工具: ${state.toolNames.join(', ')}）` : ''}`)
-    writeOut(`  运行状态:  ${state.runtimeReady ? '就绪（已加载工作区模型配置）' : `未就绪（${state.runtimeError ?? '缺少 .env'}）`}`)
+    writeOut(`  权限模式:  ${formatPermissionModeLabel(effectivePermission)}${state.toolNames.length ? `（当前可见工具: ${state.toolNames.join(', ')}）` : ''}`)
+    writeOut(`  上下文策:  ${state.contextStrategy ?? parsed.contextStrategy ?? 'managed'}（L1 微压缩 + L2 摘要 + 优雅收尾）`)
+    writeOut(`  运行状态:  ${state.runtimeReady ? '就绪（已加载工作区模型配置，可在页面顶部实时切换权限）' : `未就绪（${state.runtimeError ?? '缺少 .env'}）`}`)
     if (state.thinking) {
       writeOut(`  原生思考:  ${state.thinking}`)
     }
@@ -156,14 +214,24 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
 
   let runtime: HarnessRuntime
   try {
-    runtime = await createRuntime(event => writeOut(`[lifecycle] ${event}`), parsed.harnessMode)
+    runtime = await createRuntime(
+      event => writeOut(`[lifecycle] ${event}`),
+      parsed.harnessMode,
+      parsed.permissionMode,
+      parsed.contextStrategy,
+    )
   } catch (error) {
     writeErr(error instanceof Error ? error.message : '运行时初始化失败。')
     return 1
   }
 
   const showResult = (result: LoopResult) => {
-    writeOut(result.output || '本次运行未生成最终回答。')
+    if (streamedInCurrentRun) {
+      ;(deps.output ?? process.stdout).write('\n')
+      streamedInCurrentRun = false
+    } else {
+      writeOut(result.output || '本次运行未生成最终回答。')
+    }
     writeOut(`[meta] stopReason=${result.stopReason} durationMs=${result.durationMs}${result.detail ? ` detail=${result.detail}` : ''}`)
     if (result.usage) writeOut(`[usage] inputTokens=${result.usage.inputTokens} outputTokens=${result.usage.outputTokens}`)
   }
@@ -195,9 +263,61 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
   })
 
   let interrupted = false
+  let exitRequested = false
+  let closed = false
   const activeController = new AbortController()
+  const queuedLines: string[] = []
+  let pendingApproval:
+    | {
+        resolve: (res: ApprovalResolution) => void
+        reject: (err: Error) => void
+      }
+    | null = null
+
+  if (isUnifiedRuntime(runtime)) {
+    runtime.setApprovalHandler((request: ApprovalRequest, signal: AbortSignal) => {
+      if (signal.aborted) {
+        return Promise.reject(new Error('approval_aborted'))
+      }
+      if (closed || interrupted) {
+        return Promise.resolve({ decision: 'deny', reason: '终端会话已关闭' })
+      }
+      writeOut('')
+      writeOut(`[approval] 请求执行 ${request.toolName} (${request.sideEffect}) · ${request.summary}`)
+      writeOut(`[approval] 参数预览: ${request.argsPreview.replace(/\n/g, ' ')}`)
+      writeOut('[approval] 是否放行？输入 y（允许一次）/ a（本会话放行）/ n（拒绝）并回车：')
+      if (isTty) {
+        outputStream.write('approve [y/a/n]> ')
+      }
+
+      return new Promise<ApprovalResolution>((resolveApproval, rejectApproval) => {
+        const onAbort = () => {
+          if (pendingApproval?.resolve === wrappedResolve) {
+            pendingApproval = null
+          }
+          rejectApproval(new Error('approval_aborted'))
+        }
+        const wrappedResolve = (resolution: ApprovalResolution) => {
+          signal.removeEventListener('abort', onAbort)
+          resolveApproval(resolution)
+        }
+        const wrappedReject = (err: Error) => {
+          signal.removeEventListener('abort', onAbort)
+          rejectApproval(err)
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        pendingApproval = { resolve: wrappedResolve, reject: wrappedReject }
+      })
+    })
+  }
+
   const handleInterrupt = () => {
     interrupted = true
+    if (pendingApproval) {
+      const pending = pendingApproval
+      pendingApproval = null
+      pending.reject(new Error('approval_aborted'))
+    }
     activeController.abort()
     rl.close()
   }
@@ -206,45 +326,304 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
   rl.on('SIGINT', handleInterrupt)
   const detachSigint = registerSigint(handleInterrupt)
 
-  writeOut('Harnevo 终端只读问答已启动。输入问题运行，输入 /help 查看命令，输入 /exit 或按 Ctrl+C 退出。')
+  const currentPermLabel = isUnifiedRuntime(runtime)
+    ? formatPermissionModeLabel(runtime.permissionMode)
+    : formatPermissionModeLabel(parsed.permissionMode)
+
+  // 统一运行时在 REPL 下接入持久化会话存储，支持跨重启 --resume 续聊与 /sessions 管理
+  const stateStore = isUnifiedRuntime(runtime)
+    ? new FileStateStore({ directory: join(runtime.runsDirectory, 'sessions') })
+    : null
+  let currentSession: {
+    id: string
+    title: string
+    createdAt: string
+    updatedAt: string
+    turns: PersistedTurn[]
+    contextMessages: Message[]
+    lastRoundId?: string
+  } | null = null
+
+  const createFreshReplSession = () => {
+    const now = new Date().toISOString()
+    currentSession = {
+      id: crypto.randomUUID(),
+      title: '终端会话',
+      createdAt: now,
+      updatedAt: now,
+      turns: [],
+      contextMessages: [],
+    }
+  }
+
+  const persistReplSession = async () => {
+    if (!stateStore || !currentSession) return
+    const snapshot: PersistedSession = {
+      formatVersion: STATE_STORE_FORMAT_VERSION,
+      id: currentSession.id,
+      title: currentSession.title,
+      createdAt: currentSession.createdAt,
+      updatedAt: currentSession.updatedAt,
+      ...(isUnifiedRuntime(runtime) ? { permissionMode: runtime.permissionMode } : {}),
+      ...(currentSession.lastRoundId ? { lastRoundId: currentSession.lastRoundId } : {}),
+      turns: currentSession.turns,
+      contextMessages: currentSession.contextMessages,
+    }
+    await stateStore.save(snapshot)
+  }
+
+  const loadReplSessionByTarget = async (target: string): Promise<boolean> => {
+    if (!stateStore || !isUnifiedRuntime(runtime)) return false
+    const loaded = await stateStore.loadAndRecover(runtime.runsDirectory)
+    const found =
+      target === 'latest'
+        ? loaded.sessions[0]
+        : loaded.sessions.find(s => s.id === target || s.id.startsWith(target))
+    if (!found) return false
+    currentSession = {
+      id: found.id,
+      title: found.title,
+      createdAt: found.createdAt,
+      updatedAt: found.updatedAt,
+      turns: [...found.turns],
+      contextMessages: structuredClone([...found.contextMessages]),
+      ...(found.lastRoundId ? { lastRoundId: found.lastRoundId } : {}),
+    }
+    const ctxCount = Math.floor(found.contextMessages.length / 2)
+    writeOut(`已恢复会话 [${found.id.slice(0, 8)}] "${found.title}"（已完成上下文 ${ctxCount} 轮）。`)
+    const interrupted = found.turns.filter(t => t.status === 'interrupted')
+    for (const item of interrupted) {
+      writeOut(`[recovery] 上次中断轮次："${item.input.slice(0, 40)}" — ${item.recovery?.summary ?? '请核对状态后继续'}`)
+    }
+    return true
+  }
+
+  if (stateStore) {
+    if (parsed.resume) {
+      const ok = await loadReplSessionByTarget(parsed.resume)
+      if (!ok) {
+        writeOut(`未找到可恢复的会话 "${parsed.resume}"，已新建空白会话。`)
+        createFreshReplSession()
+      }
+    } else {
+      createFreshReplSession()
+    }
+  }
+
+  writeOut(`Harnevo 终端交互模式已启动（当前权限：${currentPermLabel}）。输入问题运行，/permission 切换权限，/sessions 续聊，/help 查看命令，/exit 或 Ctrl+C 退出。`)
 
   const showPrompt = () => {
-    if (isTty) {
+    if (isTty && !closed && !exitRequested && !interrupted) {
       outputStream.write('harnevo> ')
     }
   }
 
-  try {
-    // Why: 使用 `for await (const line of rl)` 而非循环调用 `rl.question()`：
-    // 在管道/批量输入或 EOF 场景下，`rl.question()` 容易丢弃同批次后续行或在流提前关闭后
-    // 挂起并导致 Node 跳过 finally 清理；异步迭代器能按序消费所有行并保证 EOF 时必走 finally。
-    showPrompt()
-    for await (const line of rl) {
-      if (interrupted) {
-        break
-      }
+  let processing = false
+  let doneResolve!: () => void
+  const donePromise = new Promise<void>(r => { doneResolve = r })
 
-      const trimmed = line.trim()
-      if (!trimmed) {
-        showPrompt()
-        continue
-      }
-      if (trimmed === '/exit' || trimmed === '/quit') {
-        break
-      }
-      if (trimmed === '/help') {
-        writeOut('可用交互命令：/help（帮助）、/exit 或 /quit（退出），或输入仓库问题。每次问题独立运行。')
-        showPrompt()
-        continue
-      }
-
-      const result = await runtime.run(trimmed, activeController.signal)
-      showResult(result)
-      showPrompt()
+  const maybeFinish = () => {
+    if (!processing && (exitRequested || interrupted || (closed && queuedLines.length === 0))) {
+      doneResolve()
     }
+  }
+
+  const handleReplLine = async (line: string): Promise<void> => {
+    const trimmed = line.trim()
+    if (!trimmed) {
+      showPrompt()
+      return
+    }
+    if (trimmed === '/exit' || trimmed === '/quit') {
+      exitRequested = true
+      rl.close()
+      return
+    }
+    if (trimmed === '/help') {
+      writeOut(
+        '可用交互命令：/help（帮助）、/permission [ask|auto-edit|full-auto]（切换权限）、/grants [clear]（会话授权）、/sessions（列出历史会话）、/resume <id|latest>（恢复续聊）、/new（新建会话）、/exit 或 /quit（退出）。',
+      )
+      showPrompt()
+      return
+    }
+    if (trimmed === '/new') {
+      if (stateStore) {
+        createFreshReplSession()
+        writeOut(`已创建新会话 [${currentSession!.id.slice(0, 8)}]。`)
+      } else {
+        writeOut('当前运行时未启用持久化会话。')
+      }
+      showPrompt()
+      return
+    }
+    if (trimmed === '/sessions') {
+      if (!stateStore || !isUnifiedRuntime(runtime)) {
+        writeOut('当前运行时未启用持久化会话。')
+        showPrompt()
+        return
+      }
+      const loaded = await stateStore.loadAndRecover(runtime.runsDirectory)
+      if (loaded.sessions.length === 0) {
+        writeOut('暂无历史持久化会话。')
+      } else {
+        writeOut(`本地历史会话（共 ${loaded.sessions.length} 条，可用 /resume <id前缀|latest> 恢复）：`)
+        for (const s of loaded.sessions.slice(0, 10)) {
+          const ctxCount = Math.floor(s.contextMessages.length / 2)
+          const mark = s.id === currentSession?.id ? '* ' : '  '
+          writeOut(`${mark}${s.id.slice(0, 8)} | ${s.title} | ${s.turns.length} 轮 (上下文 ${ctxCount})`)
+        }
+      }
+      showPrompt()
+      return
+    }
+    if (trimmed === '/resume' || trimmed.startsWith('/resume ')) {
+      const target = trimmed.slice('/resume'.length).trim() || 'latest'
+      const ok = await loadReplSessionByTarget(target)
+      if (!ok) writeOut(`未找到匹配的会话 "${target}"。`)
+      showPrompt()
+      return
+    }
+    if (trimmed === '/permission' || trimmed.startsWith('/permission ')) {
+      if (!isUnifiedRuntime(runtime)) {
+        writeOut('当前运行时不支持动态权限切换。')
+        showPrompt()
+        return
+      }
+      const target = trimmed.slice('/permission'.length).trim()
+      if (!target) {
+        writeOut(`当前权限模式：${formatPermissionModeLabel(runtime.permissionMode)}（可见工具：${runtime.toolNames.join(', ')}）`)
+        showPrompt()
+        return
+      }
+      const nextMode = normalizePermissionMode(target)
+      if (!nextMode) {
+        writeOut('无效权限模式，仅支持 ask、auto-edit、full-auto（兼容别名 read-only / coding）。')
+        showPrompt()
+        return
+      }
+      runtime.setPermissionMode(nextMode)
+      writeOut(`已切换权限模式为：${formatPermissionModeLabel(runtime.permissionMode)}（可见工具：${runtime.toolNames.join(', ')}）`)
+      showPrompt()
+      return
+    }
+    if (trimmed === '/grants' || trimmed === '/grants clear') {
+      if (!isUnifiedRuntime(runtime)) {
+        writeOut('当前运行时不支持会话授权管理。')
+        showPrompt()
+        return
+      }
+      if (trimmed === '/grants clear') {
+        runtime.clearSessionGrants()
+        writeOut('已清空全部本会话免审批授权。')
+      } else {
+        const grants = runtime.listSessionGrants()
+        writeOut(grants.length ? `当前本会话已授权免审批工具：${grants.join(', ')}` : '当前暂无本会话免审批授权。')
+      }
+      showPrompt()
+      return
+    }
+
+    let result: LoopResult
+    if (isUnifiedRuntime(runtime) && currentSession) {
+      const startedAt = new Date().toISOString()
+      if (currentSession.turns.length === 0) {
+        currentSession.title = trimmed.length > 26 ? `${trimmed.slice(0, 26)}…` : trimmed
+      }
+      const turn: PersistedTurn = {
+        id: crypto.randomUUID(),
+        sessionId: currentSession.id,
+        input: trimmed,
+        output: '',
+        status: 'running',
+        includedInContext: false,
+        startedAt,
+      }
+      currentSession.turns.push(turn)
+      currentSession.updatedAt = startedAt
+      await persistReplSession()
+
+      result = await runtime.runWithHistory(trimmed, {
+        initialMessages: currentSession.contextMessages,
+        signal: activeController.signal,
+      })
+      const finishedAt = new Date().toISOString()
+      const succeeded = result.stopReason === 'completed' && result.output.trim().length > 0
+      const updatedTurn: PersistedTurn = {
+        ...turn,
+        output: result.output,
+        status: succeeded ? 'completed' : result.stopReason === 'cancelled' ? 'stopped' : 'error',
+        ...(result.roundId ? { roundId: result.roundId } : {}),
+        stopReason: result.stopReason,
+        ...(result.detail ? { detail: result.detail } : {}),
+        durationMs: result.durationMs,
+        ...(result.usage ? { usage: result.usage } : {}),
+        includedInContext: succeeded,
+        finishedAt,
+      }
+      currentSession.turns[currentSession.turns.length - 1] = updatedTurn
+      currentSession.updatedAt = finishedAt
+      if (result.roundId) currentSession.lastRoundId = result.roundId
+      if (succeeded) {
+        currentSession.contextMessages.push(
+          { role: 'user', content: trimmed },
+          { role: 'assistant', content: result.output, toolCalls: [] },
+        )
+      }
+      await persistReplSession()
+    } else {
+      result = await runtime.run(trimmed, activeController.signal)
+    }
+    showResult(result)
+    showPrompt()
+  }
+
+  const drainQueue = async (): Promise<void> => {
+    if (processing) return
+    processing = true
+    try {
+      while (queuedLines.length > 0 && !interrupted && !exitRequested) {
+        const nextLine = queuedLines.shift()!
+        await handleReplLine(nextLine)
+      }
+    } finally {
+      processing = false
+      maybeFinish()
+    }
+  }
+
+  // Why: 使用事件路由 + 串行队列，在等待人工审批期间能将后续输入行实时交由审批 Resolver，
+  // 同时在管道批量输入达到 EOF 时等待队列排空并确保必走 finally 资源回收。
+  rl.on('line', (line) => {
+    if (interrupted || exitRequested) return
+    if (pendingApproval) {
+      const pending = pendingApproval
+      pendingApproval = null
+      pending.resolve(parseReplApprovalInput(line))
+      return
+    }
+    queuedLines.push(line)
+    void drainQueue()
+  })
+
+  rl.on('close', () => {
+    closed = true
+    if (pendingApproval) {
+      const pending = pendingApproval
+      pendingApproval = null
+      pending.resolve({ decision: 'deny', reason: '输入流已结束' })
+    }
+    maybeFinish()
+  })
+
+  try {
+    showPrompt()
+    await donePromise
     return 0
   } finally {
     detachSigint()
+    if (isUnifiedRuntime(runtime)) {
+      runtime.setApprovalHandler(undefined)
+    }
     rl.close()
     await runtime.dispose()
     writeOut(interrupted ? '\n已中断并完成资源清理。' : '已安全退出并完成资源清理。')

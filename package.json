@@ -9,6 +9,7 @@
   },
   "scripts": {
     "dev": "tsx src/cli/index.ts",
+    "eval": "tsx src/eval/cli.ts",
     "build": "node -e \"import('node:fs').then(fs=>fs.rmSync('dist',{recursive:true,force:true}))\" && tsc && node -e \"import('node:fs').then(fs=>fs.chmodSync('dist/cli/index.js',0o755))\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

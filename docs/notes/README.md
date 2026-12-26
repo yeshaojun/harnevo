@@ -60,4 +60,6 @@
 | 05 | [本地聊天与轨迹工作台](05-web-workbench-design.md) | `[已实现]`（61 条测试 + 浏览器渲染验收） | Web 优先入口、同会话追问、阶段 Loading、安全脱敏事件、SSE 补发与全局 CLI | Slide 03 / 13 待同步 |
 | 06 | [Tool Registry 动态工具注册与路由层](06-tool-registry.md) | `[已实现]`（68 条测试，内核零改动） | 自描述 `ToolSpec`、Cordis 热插拔回收、洋葱中间件、延迟可见性、Fail-Closed 并发评估与独立 `tool-read-file` 插件 | Slide 05 待同步 |
 | 07 | [核心工具集（黄金 6 原语与双模式边界）](07-core-tools.md) | `[已实现]`（78 条测试，双模式显式切换） | 共享工作区路径守卫、`read_file` 分页、`glob`/`grep`、`write_file`、4 级容错 `edit_file`、`bash` + 高危拦截中间件与 `recipes/coding` | Slide 05 / 06 / 11 待同步 |
+| 08 | [Agent 评测体系理论参考（Anthropic Evals 精读）](08-agent-evals-foundations.md) | `[理论参考]` | 8 大评测构件、`Transcript vs Outcome`、三类 Grader、Capability vs Regression、`pass@k` vs `pass^k`、Step 0–8 路线图与 Harnevo 缺口对照 | Slide 13 待同步 |
+| 09 | [自动化评测 Harness 与 Web 评测中心](09-eval-harness.md) | `[已实现]`（88 条测试 + 8 题参考解全过） | `src/eval/` 引擎、`.git` 剥离沙盒、Code-based Grader、`pass@k`/`pass^k`、8 道种子任务、`pnpm eval` 与 Web 评测中心菜单/双版本可视化对比 | Slide 13 待同步 |
 | 归档 | [原始导入笔记（2026-07-12）](archive/2026-07-12-harness-raw-note.md) | `[原始归档]` | 来自《得到大脑》的初始完整笔记原文（注：文中外部 OSS 签名图片链接 `Expires=1789033211` 约于 2026-09-10 过期） | — |

@@ -46,6 +46,15 @@ for (const move of moves) {
 writeFileSync(join(archiveRoot, "index.md"), buildIndex(criteria, moves));
 console.log(`Archived ${moves.length} file(s) to ${relative(archiveRoot)}`);
 
+const syncDocsScript = join(repo, "tools", "loctek", "sync-docs.mjs");
+if (existsSync(syncDocsScript)) {
+  try {
+    execFileSync(process.execPath, [syncDocsScript, repo], { stdio: "inherit" });
+  } catch (error) {
+    console.error(`Warning: failed to sync human docs after archive: ${error.message}`);
+  }
+}
+
 function parseArgs(rawArgs) {
   let repoArg = process.cwd();
   let args = rawArgs;
@@ -104,8 +113,8 @@ function buildCriteria(opts) {
 }
 
 function collectCandidates(criteria) {
-  // qa/knowledge is intentionally excluded: long-lived project knowledge is
-  // never archived with an issue (see shared/protocol.md QA rules).
+  // qa/knowledge, adr, personal, and human docs (docs/project/) are intentionally
+  // excluded: long-lived project knowledge is never archived with an issue.
   const dirs = [
     "issues",
     "work-reports",
@@ -238,7 +247,7 @@ function walk(root) {
 
 function gitLines(args) {
   try {
-    return lines(execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim());
+    return lines(execFileSync("git", ["-c", "core.quotepath=false", ...args], { cwd: repo, encoding: "utf8" }).trim());
   } catch {
     return [];
   }

@@ -27,9 +27,10 @@ corepack pnpm@8.15.9 test
 corepack pnpm@8.15.9 build
 
 # 链接全局命令后，在任意含 .env 的工作目录直接启动本地网页工作台：
-harnevo                       # 默认以 read-only 模式启动本地网页并自动打开浏览器
-harnevo --mode coding         # 显式开启 coding 模式（含 write_file / edit_file / bash + 高危拦截）
-harnevo chat                  # 进入终端交互式 REPL 模式（支持 --mode coding）
+harnevo                        # 默认以 read-only 权限模式启动本地网页并自动打开浏览器
+harnevo --permission auto-edit # 自动放行文件修改，执行命令前仍需人工审批
+harnevo --mode coding          # 等价于 --permission full-auto（含 write_file / edit_file / bash + 高危拦截）
+harnevo chat                   # 进入终端交互式 REPL 模式（支持 --permission / -P、内联审批与 /permission 切换）
 harnevo run "请先读取 README.md，再解释 Harnevo 的名称含义。"
 
 # 或在仓库内直接通过 tsx 运行：
@@ -41,6 +42,35 @@ corepack pnpm@8.15.9 dev -- run "请先读取 README.md，再解释 Harnevo 的�
 配置说明见 [贡献指南](CONTRIBUTING.md#本地模型配置)。CLI 会显示进度与 `runs/*.jsonl` 路径。真实运行会消耗模型用量；自动测试注入模型替身，不访问本机密钥或真实服务。
 
 已接入 Loctek 协作记录与校验工具，使用方式见 [贡献指南](CONTRIBUTING.md) 和 [.changes/README.md](.changes/README.md)。这些工具使用 Node.js，与 Harness 技术栈选型独立。
+
+## 权限功能模块
+
+权限治理由独立插件 [`src/plugins/permission`](src/plugins/permission/index.ts) 承担，通过公开出口向 Recipe、CLI、Web 工作台与 Eval 提供同一套协议，内核与具体工具零改动。
+
+### 四档权限模式
+
+| 模式 | 只读工具 | 文件修改（write / edit） | 命令执行（bash 等） | 定位 |
+| --- | --- | --- | --- | --- |
+| `read-only` | 自动放行 | 拒绝（Schema 对模型隐藏） | 拒绝（Schema 对模型隐藏） | 默认安全基线 |
+| `ask` | 自动放行 | 人工审批 | 人工审批 | 逐次确认 |
+| `auto-edit` | 自动放行 | 自动放行 | 人工审批 | 聚焦改码 |
+| `full-auto` | 自动放行 | 自动放行 | 自动放行（高危命令拦截与工作区边界仍不可关闭） | 全自动编码 |
+
+模式统一由 `--permission read-only | ask | auto-edit | full-auto`（简写 `-P`）指定，默认 `read-only`；历史 `--mode coding`（`-m coding`）作为兼容别名映射到 `full-auto`。REPL 内可用 `/permission` 查看或切换、`/grants [clear]` 查看或清空本会话授权；Web 工作台对应 `/api/permission` 与 `/api/permission/grants/clear`。
+
+### 双道防线
+
+- **定义可见性过滤**：`read-only` 档下写与执行工具的 Schema 不向模型暴露，节省上下文 Token 并减少无效调用。
+- **执行拦截中间件**：由 ToolRegistry 洋葱中间件在每次调用前按工具的副作用等级重新判定，任何情况下都不 Fail-Open。
+
+### 人工审批协议
+
+- 审批请求携带脱敏后的操作摘要与限长参数预览（预览上限 360 字符，超长截断）；摘要与预览均先经过运行时的 `redactText` 处理，不输出密钥原文。
+- 裁决分三档：`allow_once` 仅本次放行、`allow_session` 记入本会话按工具名免审、`deny` 携带可选原因安全回传模型，引导其不要重复相同操作。
+- **Fail-Closed**：未配置交互审批器时严格拒绝；审批过程异常、超时或用户取消一律安全拒绝，且此时工具尚未执行；取消通过 `AbortSignal` 向上抛出，由内核统一结算为 `cancelled`。
+- **降权安全**：切换权限模式默认清空本会话免审批授权，避免从高权限降档到 `ask` 后沿用旧授权。
+
+Eval 框架可注入模拟审批器以复现放行/拒绝路径；相关契约见 [`types.ts`](src/plugins/permission/types.ts)，治理流程见 [工具注册与中间件治理](docs/notes/06-tool-registry.md) 与 [核心工具与副作用边界](docs/notes/07-core-tools.md)。
 
 ## 设计原则
 

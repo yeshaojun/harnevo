@@ -5,6 +5,8 @@
  * 零外部字体/CDN 强依赖，离线本地启动即可呈现精密仪器质感与细腻微交互。
  */
 
+import { evalWorkbenchCss } from './eval-styles.js'
+
 export const workbenchCss = `
 :root {
   --bg-canvas: #0b0d11;
@@ -1410,4 +1412,211 @@ button:disabled {
     padding: 12px 14px 14px;
   }
 }
-`
+
+/* 统一权限选择器与人工审批交互卡片 */
+.permission-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.permission-picker[data-level="ask"],
+.permission-picker[data-level="auto-edit"] {
+  border-color: rgba(232, 179, 90, 0.45);
+}
+.permission-picker[data-level="full-auto"] {
+  border-color: var(--border-accent);
+  background: var(--accent-soft);
+}
+.permission-picker-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+.permission-select {
+  appearance: none;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  padding-right: 4px;
+}
+.permission-select:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.pill-btn {
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+.pill-btn:hover {
+  border-color: var(--border-accent);
+  color: var(--accent);
+}
+.approval-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(232, 179, 90, 0.5);
+  background: linear-gradient(180deg, rgba(232, 179, 90, 0.11), rgba(232, 179, 90, 0.04));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.approval-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.approval-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--warning);
+}
+.approval-summary {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+.approval-args {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-code);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  max-height: 150px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.approval-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.btn-approval {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+}
+.btn-approval:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+.btn-approval-allow {
+  background: var(--success-soft);
+  border-color: rgba(62, 207, 156, 0.45);
+  color: var(--success);
+}
+.btn-approval-session {
+  background: var(--info-soft);
+  border-color: rgba(93, 169, 233, 0.45);
+  color: var(--info);
+}
+.btn-approval-deny {
+  background: var(--danger-soft);
+  border-color: rgba(239, 100, 97, 0.45);
+  color: var(--danger);
+}
+.stream-caret {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 3px;
+  vertical-align: text-bottom;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: harnevo-caret-blink 0.9s steps(2, start) infinite;
+}
+@keyframes harnevo-caret-blink {
+  to { visibility: hidden; }
+}
+.session-row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
+.session-row .nav-item {
+  flex: 1;
+  min-width: 0;
+}
+.session-del-btn {
+  flex-shrink: 0;
+  width: 24px;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: 13px;
+  opacity: 0;
+  transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.session-row:hover .session-del-btn,
+.session-del-btn:focus-visible {
+  opacity: 1;
+}
+.session-del-btn:hover {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.recovery-card {
+  margin-top: 10px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(232, 179, 90, 0.45);
+  background: rgba(232, 179, 90, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.recovery-card.danger {
+  border-color: rgba(239, 100, 97, 0.5);
+  background: rgba(239, 100, 97, 0.09);
+}
+.recovery-effects {
+  margin: 0;
+  padding-left: 18px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.recovery-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.recovery-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+` + evalWorkbenchCss

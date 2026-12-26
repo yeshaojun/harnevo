@@ -6,18 +6,22 @@
  */
 
 import type { LoopBudget, LoopTraceRecord, ModelUsage, StopReason, ThinkingMode } from '../kernel/index.js'
-import type { HarnessMode, ReadonlyRecipeOptions, ReadonlyRuntime } from '../recipes/read-only/index.js'
+import type { ContextSnapshotStats, ContextStrategy } from '../plugins/context-managed/index.js'
+import type { ApprovalDecision, ApprovalRequest, PermissionMode } from '../plugins/permission/index.js'
+import type { SessionForkOrigin, TurnRecoveryInfo } from '../plugins/state-store/index.js'
+import type { HarnessMode, UnifiedRecipeOptions, UnifiedRuntime } from '../recipes/unified/index.js'
 
 /** 运行中的实时阶段（非逐字流式，真实反映 Loop 所处执行节点）。 */
 export type RunStage =
   | 'preparing'
   | 'model_request'
+  | 'awaiting_approval'
   | 'tool_executing'
   | 'finalizing'
   | 'stopping'
 
-/** 单个问答轮次的运行状态。 */
-export type ChatTurnStatus = 'running' | 'completed' | 'stopped' | 'error'
+/** 单个问答轮次的运行状态（含重启检测到的 interrupted 中断态）。 */
+export type ChatTurnStatus = 'running' | 'completed' | 'stopped' | 'error' | 'interrupted'
 
 /** 聊天区展示的单轮问答记录；仅 completed 轮次会进入同会话后续上下文。 */
 export interface ChatTurn {
@@ -47,6 +51,8 @@ export interface ChatTurn {
   readonly startedAt: string
   /** 结束时间（ISO 8601）。 */
   readonly finishedAt?: string
+  /** 进程异常中断轮次的副作用核查与恢复建议。 */
+  readonly recovery?: TurnRecoveryInfo
 }
 
 /** 左侧边栏展示的会话摘要。 */
@@ -59,12 +65,16 @@ export interface SessionSummary {
   readonly createdAt: string
   /** 最近更新时间（ISO 8601）。 */
   readonly updatedAt: string
-  /** 总问答轮次数（含进行中/失败/取消）。 */
+  /** 总问答轮次数（含进行中/失败/取消/中断）。 */
   readonly turnCount: number
   /** 已进入多轮上下文的有效完成轮次数。 */
   readonly contextTurnCount: number
   /** 最近一次关联的 Round 标识。 */
   readonly lastRoundId?: string
+  /** 是否包含待处理的异常中断轮次。 */
+  readonly hasInterruptedTurn?: boolean
+  /** 若该会话通过分叉产生，记录来源会话与轮次。 */
+  readonly forkedFrom?: SessionForkOrigin
 }
 
 /** 完整会话详情。 */
@@ -141,12 +151,24 @@ export interface ActiveRunSnapshot {
   readonly startedAt: string
   /** 用户是否已发起停止请求。 */
   readonly stopping: boolean
+  /** 当前步骤正在流式输出的正文缓冲（仅脱敏正文，不含思维链）。 */
+  readonly streamingText?: string
 }
 
 /** 顶部状态栏与前端引导所需的工作区脱敏元信息。 */
 export interface WorkbenchStateSnapshot {
-  /** 当前运行模式（默认 read-only；显式指定时为 coding）。 */
+  /** 兼容历史双态摘要（read-only / coding），随 permissionMode 实时映射。 */
   readonly mode: HarnessMode
+  /** 当前生效的统一四档权限模式（read-only / ask / auto-edit / full-auto）。 */
+  readonly permissionMode: PermissionMode
+  /** 当前生效的上下文管理策略（managed / basic）。 */
+  readonly contextStrategy?: ContextStrategy
+  /** 最近一次上下文组装的白盒压缩统计快照（未运行或 basic 模式为 null）。 */
+  readonly contextStats?: ContextSnapshotStats | null
+  /** 当前已授予本会话免审批的工具名称列表。 */
+  readonly sessionGrants: readonly string[]
+  /** 当前等待人工裁决的脱敏审批请求（无审批挂起时为 null）。 */
+  readonly pendingApproval: ApprovalRequest | null
   /** 当前已激活暴露给模型的工具名称列表。 */
   readonly toolNames: readonly string[]
   /** 工作区目录名（仅 basename）。 */
@@ -167,6 +189,12 @@ export interface WorkbenchStateSnapshot {
   readonly activeRun: ActiveRunSnapshot | null
   /** 当前工作区可查看的轨迹总数。 */
   readonly traceCount: number
+  /** 当前工作区可查看的历史评测运行总数（位于 runs/evals/）。 */
+  readonly evalCount?: number
+  /** 本次启动从磁盘检测并标记为中断的轮次数。 */
+  readonly recoveredInterruptedTurns?: number
+  /** 启动时因损坏或版本不兼容而被隔离跳过的会话文件名。 */
+  readonly corruptedSessionFiles?: readonly string[]
 }
 
 /** 通过 SSE 推送给浏览器的有序安全事件（仅包含脱敏数据）。 */
@@ -205,11 +233,55 @@ export type WorkbenchStreamEvent =
       readonly summary?: TraceRoundSummary
       readonly activeRun: null
     }
+  | {
+      readonly id: number
+      readonly type: 'permission_changed'
+      readonly at: string
+      readonly mode: HarnessMode
+      readonly permissionMode: PermissionMode
+      readonly toolNames: readonly string[]
+      readonly budget?: LoopBudget
+      readonly sessionGrants: readonly string[]
+    }
+  | {
+      readonly id: number
+      readonly type: 'approval_required'
+      readonly at: string
+      readonly request: ApprovalRequest
+      readonly activeRun: ActiveRunSnapshot | null
+    }
+  | {
+      readonly id: number
+      readonly type: 'approval_resolved'
+      readonly at: string
+      readonly requestId: string
+      readonly decision: ApprovalDecision | 'cancelled'
+      readonly sessionGrants: readonly string[]
+      readonly activeRun: ActiveRunSnapshot | null
+    }
+  | {
+      readonly id: number
+      readonly type: 'context_stats'
+      readonly at: string
+      readonly stats: ContextSnapshotStats
+    }
+  | {
+      readonly id: number
+      readonly type: 'text_delta'
+      readonly at: string
+      readonly sessionId: string
+      readonly turnId: string
+      readonly delta: string
+    }
 
 /** 启动本地 Web 工作台服务的配置选项。 */
 export interface WorkbenchServerOptions {
-  /** 运行模式，默认 read-only（只读探索）；显式设为 coding 时启用读写与受控命令工具。 */
+  /** 兼容旧运行模式参数（coding 映射到 full-auto，read-only 映射到 read-only）。 */
   readonly mode?: HarnessMode
+  /** 统一四档权限模式（优先于 mode），默认 read-only。 */
+  readonly permissionMode?: PermissionMode
+  /** 上下文管理策略（默认 managed，可选 basic 对照）。 */
+  readonly contextStrategy?: ContextStrategy
   /** 绑定的工作区根目录，默认 process.cwd()。 */
   readonly workspaceRoot?: string
   /** 轨迹存储目录，默认 <workspaceRoot>/runs。 */
@@ -219,9 +291,9 @@ export interface WorkbenchServerOptions {
   /** 监听端口，默认 0（自动分配空闲端口）。 */
   readonly port?: number
   /** 自定义运行时工厂（供行为测试注入隔离 HTTP 替身，避免访问真实模型）。 */
-  readonly createRuntime?: (options: ReadonlyRecipeOptions) => Promise<ReadonlyRuntime>
-  /** 自定义只读 Recipe 配置透传（例如测试中注入 model / budget）。 */
-  readonly recipeOptions?: ReadonlyRecipeOptions
+  readonly createRuntime?: (options: UnifiedRecipeOptions) => Promise<UnifiedRuntime>
+  /** 自定义统一 Recipe 配置透传（例如测试中注入 model / budget）。 */
+  readonly recipeOptions?: UnifiedRecipeOptions
 }
 
 /** 运行中的本地 Web 工作台控制句柄。 */

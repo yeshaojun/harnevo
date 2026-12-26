@@ -8,44 +8,117 @@ import type { WorkbenchServer } from '../web/index.js'
 const probeRuntime = (onLifecycleLog: (message: string) => void) => createBaselineRuntime({ onLifecycleLog })
 
 describe('cli/args', () => {
-  it('defaults to web read-only mode and parses --mode, web flags, chat/repl, run, leading --, help and invalid commands', () => {
-    expect(parseCliArgs([])).toEqual({ mode: 'web', harnessMode: 'read-only', open: true })
+  it('defaults to web ask mode and parses --permission, legacy --mode, web flags, chat/repl, run, leading --, help and invalid commands', () => {
+    expect(parseCliArgs([])).toEqual({
+      mode: 'web',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      open: true,
+    })
     expect(parseCliArgs(['web', '--port', '18739', '--no-open', '--mode', 'coding'])).toEqual({
       mode: 'web',
       harnessMode: 'coding',
+      permissionMode: 'full-auto',
       port: 18739,
       open: false,
+    })
+    expect(parseCliArgs(['-p', '8080', '--permission', 'ask'])).toEqual({
+      mode: 'web',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      port: 8080,
+      open: true,
     })
     expect(parseCliArgs(['-p', '8080', '-m', 'coding'])).toEqual({
       mode: 'web',
       harnessMode: 'coding',
+      permissionMode: 'full-auto',
       port: 8080,
       open: true,
     })
-    expect(parseCliArgs(['--port=9090', '--no-open', '--mode=read-only'])).toEqual({
+    expect(parseCliArgs(['--port=9090', '--no-open', '--permission=auto-edit'])).toEqual({
       mode: 'web',
-      harnessMode: 'read-only',
+      harnessMode: 'coding',
+      permissionMode: 'auto-edit',
       port: 9090,
       open: false,
     })
-    expect(parseCliArgs(['chat'])).toEqual({ mode: 'repl', harnessMode: 'read-only' })
-    expect(parseCliArgs(['chat', '--mode', 'coding'])).toEqual({ mode: 'repl', harnessMode: 'coding' })
-    expect(parseCliArgs(['repl'])).toEqual({ mode: 'repl', harnessMode: 'read-only' })
-    expect(parseCliArgs(['run', 'ping'])).toEqual({ mode: 'run', harnessMode: 'read-only', prompt: 'ping' })
+    expect(parseCliArgs(['web', '--context', 'basic', '--no-open'])).toEqual({
+      mode: 'web',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      contextStrategy: 'basic',
+      open: false,
+    })
+    expect(parseCliArgs(['--context', 'invalid']).mode).toBe('error')
+    expect(parseCliArgs(['--port=9090', '--no-open', '--mode=read-only'])).toEqual({
+      mode: 'web',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      port: 9090,
+      open: false,
+    })
+    expect(parseCliArgs(['chat'])).toEqual({
+      mode: 'repl',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+    })
+    expect(parseCliArgs(['chat', '--mode', 'coding'])).toEqual({
+      mode: 'repl',
+      harnessMode: 'coding',
+      permissionMode: 'full-auto',
+    })
+    expect(parseCliArgs(['chat', '--permission', 'ask'])).toEqual({
+      mode: 'repl',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+    })
+    expect(parseCliArgs(['chat', '--resume'])).toEqual({
+      mode: 'repl',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      resume: 'latest',
+    })
+    expect(parseCliArgs(['chat', '--resume', 'sess-123', '--permission', 'auto-edit'])).toEqual({
+      mode: 'repl',
+      harnessMode: 'coding',
+      permissionMode: 'auto-edit',
+      resume: 'sess-123',
+    })
+    expect(parseCliArgs(['repl'])).toEqual({
+      mode: 'repl',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+    })
+    expect(parseCliArgs(['run', 'ping'])).toEqual({
+      mode: 'run',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      prompt: 'ping',
+    })
     expect(parseCliArgs(['run', '--mode', 'coding', 'fix', 'bug'])).toEqual({
       mode: 'run',
       harnessMode: 'coding',
+      permissionMode: 'full-auto',
       prompt: 'fix bug',
+    })
+    expect(parseCliArgs(['run', '--permission', 'auto-edit', 'edit', 'doc'])).toEqual({
+      mode: 'run',
+      harnessMode: 'coding',
+      permissionMode: 'auto-edit',
+      prompt: 'edit doc',
     })
     expect(parseCliArgs(['--', 'run', 'hello', 'world'])).toEqual({
       mode: 'run',
-      harnessMode: 'read-only',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
       prompt: 'hello world',
     })
     expect(parseCliArgs(['--help'])).toEqual({ mode: 'help' })
     expect(parseCliArgs(['run', '   ']).mode).toBe('error')
     expect(parseCliArgs(['web', '--port', '99999']).mode).toBe('error')
     expect(parseCliArgs(['--mode', 'unsafe']).mode).toBe('error')
+    expect(parseCliArgs(['--permission', 'yolo']).mode).toBe('error')
     expect(parseCliArgs(['unknown']).mode).toBe('error')
   })
 })
@@ -59,6 +132,7 @@ describe('cli/runner', () => {
     const openSpy = vi.fn(async () => true)
     const startSpy = vi.fn(async (opts): Promise<WorkbenchServer> => {
       expect(opts.mode).toBe('coding')
+      expect(opts.permissionMode).toBe('full-auto')
       expect(opts.workspaceRoot).toBe('/tmp/demo-ws')
       expect(opts.port).toBe(18739)
       return {
@@ -68,6 +142,9 @@ describe('cli/runner', () => {
         sessionToken: 'fixture-token',
         getState: async () => ({
           mode: 'coding',
+          permissionMode: 'full-auto',
+          sessionGrants: [],
+          pendingApproval: null,
           toolNames: ['read_file', 'glob', 'grep', 'write_file', 'edit_file', 'bash'],
           workspaceName: 'demo-ws',
           workspaceRoot: '/tmp/demo-ws',

@@ -19,6 +19,8 @@ export {
 } from './workspace-guard.js'
 export type {
   RegisteredToolInfo,
+  ToolConcurrencyGuard,
+  ToolDefinitionFilter,
   ToolExecutionContext,
   ToolExecutionOutcome,
   ToolMiddleware,

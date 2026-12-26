@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 function git(args) {
   try {
-    return execFileSync("git", args, { encoding: "utf8" }).trim();
+    return execFileSync("git", ["-c", "core.quotepath=false", ...args], { encoding: "utf8" }).trim();
   } catch {
     return "";
   }

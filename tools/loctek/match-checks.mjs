@@ -14,6 +14,12 @@ const matched = records.filter((rec) => {
   return matchesFiles(rec, targetFiles);
 });
 
+const checkpoints = loadFeatureCheckpoints(repo, config);
+const matchedCheckpoints = checkpoints.filter((chk) => {
+  if (chk.status !== "active") return false;
+  return matchesFiles(chk, targetFiles);
+});
+
 const autoRuleHits = options.staged ? evaluateAutoRules(matched, targetFiles) : [];
 
 if (options.json) {
@@ -35,6 +41,19 @@ if (options.json) {
           check_points: rec.checkPoints,
           file: rec.rel,
         })),
+        matched_checkpoints: matchedCheckpoints.map((chk) => ({
+          id: chk.id,
+          feature: chk.feature,
+          origin: chk.origin,
+          owner: chk.owner,
+          trigger: chk.trigger,
+          entry_url: chk.entryUrl,
+          spec_file: chk.specFile,
+          paths: chk.paths,
+          baselines: chk.baselines,
+          checks: chk.checks,
+          file: chk.rel,
+        })),
         auto_rule_hits: autoRuleHits,
       },
       null,
@@ -42,26 +61,38 @@ if (options.json) {
     ),
   );
 } else {
-  printHumanReport({ targetFiles, matched, autoRuleHits, level: options.level });
+  printHumanReport({ targetFiles, matched, matchedCheckpoints, autoRuleHits, level: options.level });
 }
 
 if (options.failOnHit && autoRuleHits.length > 0) {
   process.exit(2);
 }
 
-function printHumanReport({ targetFiles, matched, autoRuleHits, level }) {
+function printHumanReport({ targetFiles, matched, matchedCheckpoints, autoRuleHits, level }) {
   console.log(`Loctek Check Matcher (level=${level}, files=${targetFiles.length})`);
-  if (!matched.length) {
-    console.log("- No matching knowledge checks.");
+  if (!matched.length && !matchedCheckpoints.length) {
+    console.log("- No matching knowledge checks or feature checkpoints.");
     return;
   }
-  console.log(`Matched ${matched.length} knowledge check(s):`);
-  for (const rec of matched) {
-    console.log(`\n[${rec.id}] ${rec.title} (${rec.checkLevel}) — ${rec.rel}`);
-    if (rec.problem) console.log(`  问题: ${firstLine(rec.problem)}`);
-    if (rec.solution) console.log(`  方案: ${firstLine(rec.solution)}`);
-    if (rec.checkPoints.length) {
-      for (const cp of rec.checkPoints) console.log(`  检查点: ${cp}`);
+  if (matched.length) {
+    console.log(`Matched ${matched.length} knowledge check(s):`);
+    for (const rec of matched) {
+      console.log(`\n[${rec.id}] ${rec.title} (${rec.checkLevel}) — ${rec.rel}`);
+      if (rec.problem) console.log(`  问题: ${firstLine(rec.problem)}`);
+      if (rec.solution) console.log(`  方案: ${firstLine(rec.solution)}`);
+      if (rec.checkPoints.length) {
+        for (const cp of rec.checkPoints) console.log(`  检查点: ${cp}`);
+      }
+    }
+  }
+  if (matchedCheckpoints.length) {
+    console.log(`\nMatched ${matchedCheckpoints.length} feature checkpoint(s) (保护已有功能细节不被误改):`);
+    for (const chk of matchedCheckpoints) {
+      console.log(`\n[${chk.id}] ${chk.feature} (owner=${chk.owner}, origin=${chk.origin}, trigger=${chk.trigger}) — ${chk.rel}`);
+      if (chk.entryUrl) console.log(`  入口: ${chk.entryUrl}`);
+      if (chk.specFile) console.log(`  回归脚本: ${chk.specFile}`);
+      for (const item of chk.checks.slice(0, 6)) console.log(`  • ${item}`);
+      if (chk.baselines.length) console.log(`  基准截图: ${chk.baselines.join(", ")}`);
     }
   }
   if (autoRuleHits.length) {
@@ -223,19 +254,57 @@ function matchGlob(file, pattern) {
   return new RegExp(`^${regexStr}$`).test(normFile);
 }
 
+function loadFeatureCheckpoints(base, cfg) {
+  const abs = resolve(base, cfg.checkpointsDir);
+  if (!existsSync(abs)) return [];
+  const out = [];
+  for (const file of listMarkdownFiles(abs)) {
+    const text = readFileSync(file, "utf8");
+    const fm = parseFrontmatter(text) || {};
+    if (fm.type && String(fm.type).toLowerCase() !== "feature-checkpoint") continue;
+    const rel = normalizeRel(pathRelative(base, file));
+    const checkSec = extractSection(text, ["检查点明细", "必须保住的细节", "Checkpoints"]);
+    const checks = checkSec
+      ? checkSec
+          .split(/\r?\n/)
+          .map((line) => line.replace(/^\s*(?:\d+\.|[-*])\s*/, "").trim())
+          .filter(Boolean)
+      : [];
+    out.push({
+      id: String(fm.id || "").trim() || inferIdFromName(rel),
+      feature: String(fm.feature || "").trim() || extractTitle(text) || rel,
+      origin: String(fm.origin || "feature").trim().toLowerCase(),
+      owner: String(fm.owner || "unknown").trim(),
+      status: String(fm.status || "active").trim().toLowerCase(),
+      trigger: String(fm.trigger || "pr").trim().toLowerCase(),
+      entryUrl: String(fm.entry_url || "").trim(),
+      specFile: String(fm.spec_file || "").trim(),
+      paths: Array.isArray(fm.paths) ? fm.paths : fm.paths ? [String(fm.paths)] : [],
+      tags: Array.isArray(fm.tags) ? fm.tags : fm.tags ? [String(fm.tags)] : [],
+      baselines: Array.isArray(fm.baselines) ? fm.baselines : fm.baselines ? [String(fm.baselines)] : [],
+      checks,
+      rel,
+    });
+  }
+  return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+
 function readLoctekConfig(base) {
   const defaults = {
     adrDir: ".changes/adr",
     pitfallDir: ".changes/qa/knowledge",
+    checkpointsDir: ".changes/qa/checkpoints",
   };
   const cfgPath = join(base, ".changes", "config.yml");
   if (!existsSync(cfgPath)) return defaults;
   const text = readFileSync(cfgPath, "utf8");
   const adrMatch = text.match(/^\s*adr_dir:\s*(.+)$/m);
   const pitfallMatch = text.match(/^\s*pitfall_dir:\s*(.+)$/m);
+  const chkMatch = text.match(/^\s*checkpoints:\s*(.+)$/m);
   return {
     adrDir: adrMatch ? stripQuotes(adrMatch[1]) : defaults.adrDir,
     pitfallDir: pitfallMatch ? stripQuotes(pitfallMatch[1]) : defaults.pitfallDir,
+    checkpointsDir: chkMatch ? stripQuotes(chkMatch[1]) : defaults.checkpointsDir,
   };
 }
 

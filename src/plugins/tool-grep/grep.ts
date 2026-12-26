@@ -25,7 +25,9 @@ import {
 const DEFAULT_LIMIT = 50
 const MAX_LIMIT = 200
 const MAX_FILE_BYTES = 512 * 1024
-const MAX_LINE_PREVIEW_CHARS = 300
+const MAX_LINE_PREVIEW_CHARS = 200
+const MAX_MATCHES_PER_FILE_IN_DIR = 12
+const REGEX_META_HINT_PATTERN = /[|.*+?^$()[\]\\]/
 const ALLOWED_KEYS = new Set(['pattern', 'path', 'glob', 'regex', 'caseSensitive', 'limit'])
 
 /** `grep` 解析后的强类型参数。 */
@@ -163,8 +165,9 @@ export function createGrepTool(options: GrepToolOptions): ToolSpec<GrepArgs> {
       const globMatcher = args.glob ? compileGlobMatcher(args.glob) : undefined
       const hits: string[] = []
       let truncated = false
+      let perFileCappedCount = 0
 
-      async function searchFile(fileAbs: string): Promise<void> {
+      async function searchFile(fileAbs: string, perFileLimit: number | undefined): Promise<void> {
         context.signal.throwIfAborted()
         const rel = toPosixRelative(root, fileAbs)
         if (globMatcher && !globMatcher(rel) && !globMatcher(rel.split('/').at(-1) ?? rel)) {
@@ -194,6 +197,7 @@ export function createGrepTool(options: GrepToolOptions): ToolSpec<GrepArgs> {
 
           const text = context.redactText(slice.toString('utf8')).replace(/\r\n/g, '\n')
           const lines = text.split('\n')
+          let fileHits = 0
           for (let i = 0; i < lines.length; i++) {
             const line = lines[i]!
             if (lineMatcher(line)) {
@@ -201,10 +205,16 @@ export function createGrepTool(options: GrepToolOptions): ToolSpec<GrepArgs> {
                 truncated = true
                 return
               }
+              if (perFileLimit !== undefined && fileHits >= perFileLimit) {
+                perFileCappedCount += 1
+                hits.push(`${rel}: ... [more matches in this file omitted; pass path="${rel}" to inspect all]`)
+                return
+              }
               const preview = line.length > MAX_LINE_PREVIEW_CHARS
                 ? `${line.slice(0, MAX_LINE_PREVIEW_CHARS)}…`
                 : line
               hits.push(`${rel}:${i + 1}: ${preview}`)
+              fileHits += 1
             }
           }
         } finally {
@@ -231,14 +241,14 @@ export function createGrepTool(options: GrepToolOptions): ToolSpec<GrepArgs> {
           if (entry.isDirectory()) {
             await walk(full)
           } else if (entry.isFile()) {
-            await searchFile(full)
+            await searchFile(full, MAX_MATCHES_PER_FILE_IN_DIR)
           }
         }
       }
 
       const startStat = await stat(startCheck.absolutePath)
       if (startStat.isFile()) {
-        await searchFile(startCheck.absolutePath)
+        await searchFile(startCheck.absolutePath, undefined)
       } else if (startStat.isDirectory()) {
         await walk(startCheck.absolutePath)
       } else {
@@ -246,10 +256,16 @@ export function createGrepTool(options: GrepToolOptions): ToolSpec<GrepArgs> {
       }
 
       if (hits.length === 0) {
+        if (!args.regex && REGEX_META_HINT_PATTERN.test(args.pattern)) {
+          return {
+            status: 'success',
+            output: `[no matches for "${args.pattern}" (literal mode); hint: pattern contains regex characters—set regex=true if you intended regex/alternation]`,
+          }
+        }
         return { status: 'success', output: `[no matches for "${args.pattern}"]` }
       }
-      if (truncated) {
-        hits.push(`[truncated: showing first ${hits.length} matches; narrow path or glob to see more]`)
+      if (truncated || perFileCappedCount > 0) {
+        hits.push(`[truncated: showing compact matches; narrow path or glob to inspect further]`)
       }
       return { status: 'success', output: hits.join('\n') }
     },

@@ -5,6 +5,7 @@
 ## 一、当前演讲稿
 
 - [harness-engineering.html](harness-engineering.html)：《Harness 驾驭工程：从零构建动态 Agent 运行时》（14 页，覆盖 [00-harness-foundations.md](../docs/notes/00-harness-foundations.md) 全部 12 大主题 + Harnevo 路线与防失控原则）。
+- [harness-whiteboard-deck.html](harness-whiteboard-deck.html)：《如何从 0 搭建一个 Harness 架构？》（19 页手绘白板版，面向部门研发与产品分享；按「问题驱动 → 真实踩坑 → 前沿论文」主线，从 P05 起随垂直 Loop 动态演进并逐块贴上 7 块便利贴积木，含 P05 实时问答动画、P07/P08 互动翻牌提问、P10 水位线模拟器，以及 P15–P18“自动化闭卷考试 4 件套”+ 3 大场景评测案例与 Harnevo 评测中心实践）。
 
 ## 二、演示快捷键与交互功能
 
@@ -43,3 +44,5 @@
 | Slide 03 / 04 / 05 / 13（当前已具备同步证据） | [最小只读 Loop](../docs/notes/04-minimal-loop.md) | `THEORY`（本轮仅登记，未改 HTML） | 可更新为真实 2 次模型/1 次工具/1828 Token、54 条测试、受限文件与 JSONL；每个机制单独升级，不将全套理论动画整体标为已验证 |
 | Slide 05（待同步） | [Tool Registry 动态工具注册与路由层](../docs/notes/06-tool-registry.md) | `THEORY`（本轮仅登记，未改 HTML） | 已落地 `tool-registry` + `tool-read-file`（Cordis 自动回收、洋葱中间件、Fail-Closed 并发判定、延迟可见性）；可在 Slide 05 升级 Tool Registry 部分为 `IMPLEMENTED`（不含 Offload/多工具实装） |
 | Slide 05 / 06 / 11（待同步） | [核心工具集（黄金 6 原语与双模式边界）](../docs/notes/07-core-tools.md) | `THEORY`（本轮仅登记，未改 HTML） | 已落地 `read_file` 分页、`glob`、`grep`、`write_file`、4 级容错+唯一性 `edit_file`、`bash` 进程组强杀与基础高危拦截中间件（不含人工审批 UI 与并行调度） |
+| Slide 13（待同步） | [Agent 评测体系理论参考（Anthropic Evals 精读）](../docs/notes/08-agent-evals-foundations.md) | `THEORY`（本轮仅登记，未改 HTML） | 补充 `Transcript vs Outcome` 分离、三类 Grader、`Capability → Regression` 毕业机制、`pass@k` vs `pass^k` 及“评产出不卡路径”原则；保持理论徽章，待 Harnevo 评测基线跑通后注入实测数据 |
+| Slide 13（已具备实现证据） | [自动化评测 Harness 与 Web 评测中心](../docs/notes/09-eval-harness.md) | `THEORY`（本轮仅登记，未改 HTML） | 已落地 `src/eval/`、`evals/fixtures/`、8 道种子任务参考解自检与 Web 评测中心菜单/双版本对比；可将评测框架部分升级为 `IMPLEMENTED`，真实模型指标待跑通基线后再升级为 `VERIFIED` |

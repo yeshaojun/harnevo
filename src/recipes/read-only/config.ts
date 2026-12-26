@@ -14,7 +14,7 @@ export interface ReadonlyConfig {
 /** 用户未覆盖时使用的 Recipe 底线；内核本身不持有供应商/应用默认值。 */
 export const defaultBudget: LoopBudget = {
   maxSteps: 8, maxDurationMs: 120_000, modelTimeoutMs: 60_000, toolTimeoutMs: 5_000,
-  maxOutputTokens: 4_096, maxTotalTokens: 20_000, maxToolOutputBytes: 16_384,
+  maxOutputTokens: 8_192, maxTotalTokens: 60_000, maxToolOutputBytes: 16_384,
 }
 
 export async function loadConfig(root: string): Promise<ReadonlyConfig> {

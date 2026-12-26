@@ -77,6 +77,15 @@ describe('plugins/tool-grep', () => {
       expect(secretHit.status).toBe('success')
       expect(secretHit.output).not.toContain('sk-grep-hidden-token-999')
       expect(secretHit.output).toContain('[REDACTED]')
+
+      // 字面模式下包含正则元字符且 0 命中时，返回可操作的纠偏提示
+      const regexHint = await registry.execute(
+        { id: 'q5', name: 'grep', arguments: { pattern: 'Harnevo|runLoop' } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(regexHint.status).toBe('success')
+      expect(regexHint.output).toContain('regex=true')
     } finally {
       await registryFiber.dispose()
     }

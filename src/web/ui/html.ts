@@ -37,9 +37,25 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
           <span class="brand-name">Harnevo</span>
           <span class="brand-tag">Observatory</span>
         </div>
+        <nav class="primary-nav" role="tablist" aria-label="主功能菜单">
+          <button type="button" id="nav-chat-btn" class="nav-tab active" data-main-view="chat">对话与轨迹</button>
+          <button type="button" id="nav-eval-btn" class="nav-tab" data-main-view="eval">
+            <span>评测中心</span>
+            <span id="nav-eval-count" class="nav-count">0</span>
+          </button>
+        </nav>
         <span id="workspace-badge" class="pill pill-mono">${escapeHtml(payload.workspaceName)}</span>
-        <span id="mode-badge" class="pill pill-mono" style="display:none"></span>
+        <label class="permission-picker" title="统一权限模式（空闲时可随时切换，无需重启）">
+          <span class="permission-picker-label">权限</span>
+          <select id="permission-select" class="permission-select" aria-label="权限模式选择">
+            <option value="ask">逐次审批 (ask)</option>
+            <option value="auto-edit">自动编辑 (auto-edit)</option>
+            <option value="full-auto">全自动 (full-auto)</option>
+          </select>
+        </label>
+        <button type="button" id="grants-clear-btn" class="pill pill-mono pill-btn" style="display:none" title="点击清空本会话免审批授权"></button>
         <span class="pill"><span id="status-dot" class="status-dot"></span><span id="status-text">连接中</span></span>
+        <span id="context-badge" class="pill pill-mono" style="display:none"></span>
         <span id="thinking-badge" class="pill pill-mono" style="display:none"></span>
       </div>
       <div class="topbar-right">
@@ -52,7 +68,7 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
       </div>
     </header>
 
-    <div id="workspace" class="workspace" data-mobile-view="chat">
+    <div id="workspace" class="workspace" data-mobile-view="chat" data-main-view="chat">
       <aside id="sidebar" class="sidebar" aria-label="会话与历史轨迹">
         <div class="sidebar-head">
           <button type="button" id="new-session-btn" class="btn-new-session">
@@ -89,6 +105,26 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
           </div>
         </div>
       </main>
+
+      <section id="eval-pane" class="eval-pane" style="display:none" aria-label="评测中心与版本对比">
+        <aside class="eval-sidebar" aria-label="历史评测列表">
+          <div class="eval-sidebar-head">
+            <span class="eval-sidebar-title">评测记录 (runs/evals)</span>
+            <button type="button" id="eval-refresh-btn" class="icon-btn" style="height:26px;padding:0 8px;" title="刷新评测记录">↻ 刷新</button>
+          </div>
+          <div id="eval-run-list" class="eval-sidebar-scroll"></div>
+        </aside>
+        <div class="eval-main">
+          <div class="eval-toolbar">
+            <div class="segmented" role="tablist" aria-label="评测视图切换">
+              <button type="button" id="eval-sub-detail-btn" class="active">单次结果详情</button>
+              <button type="button" id="eval-sub-compare-btn">双版本对比 (A vs B)</button>
+            </div>
+            <div style="font-size:12px;color:var(--text-muted);">点击任意 Trial「查看白盒轨迹」即可在右侧面板回放完整 JSONL</div>
+          </div>
+          <div id="eval-content" class="eval-scroll"></div>
+        </div>
+      </section>
 
       <div id="resizer" class="resizer" title="拖拽调节轨迹面板宽度"></div>
 

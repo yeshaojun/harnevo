@@ -1,0 +1,1908 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>如何从 0 搭建一个 Harness 架构？· 架构师白板分享版（19 页完整版）</title>
+<style>
+  :root {
+    --paper: #fdfcf7;
+    --paper-2: #f4f1e6;
+    --ink: #1d2432;
+    --ink-2: #465063;
+    --muted: #758094;
+    --blue: #1d4ed8;
+    --blue-soft: #e8f0fe;
+    --orange: #d9531e;
+    --orange-soft: #ffedd5;
+    --green: #15803d;
+    --green-soft: #dcfce7;
+    --purple: #6d28d9;
+    --purple-soft: #ede9fe;
+    --rose: #be123c;
+    --rose-soft: #ffe4e6;
+    --yellow-hl: #fef08a;
+    --blue-hl: rgba(59, 130, 246, 0.18);
+    --green-hl: #bbf7d0;
+    --rose-hl: #fecdd3;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%; height: 100%;
+    overflow: hidden;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 白板方格纸底层纹理 */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background-image:
+      radial-gradient(50% 42% at 86% 12%, rgba(254, 240, 138, 0.24), transparent 70%),
+      radial-gradient(45% 45% at 12% 90%, rgba(219, 234, 254, 0.24), transparent 70%),
+      linear-gradient(rgba(29, 36, 50, 0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(29, 36, 50, 0.045) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
+    z-index: 0;
+  }
+
+  button { font: inherit; color: inherit; cursor: pointer; background: none; border: none; }
+  code {
+    font-family: "JetBrains Mono", "SF Mono", Menlo, ui-monospace, monospace;
+    font-size: 0.88em;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--blue-soft);
+    color: #1e40af;
+  }
+
+  /* ==================== 右上角轻量演讲辅助控件 ==================== */
+  .top-tools {
+    position: fixed;
+    top: 16px; right: 24px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    z-index: 30;
+  }
+
+  .sketch-ctrl {
+    height: 32px;
+    padding: 0 12px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink);
+    background: #ffffff;
+    border: 1.8px solid var(--ink);
+    border-radius: 18px 6px 16px 8px / 8px 16px 6px 18px;
+    box-shadow: 2px 2px 0 rgba(29, 36, 50, 0.16);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: transform 120ms ease, background 140ms ease;
+  }
+  .sketch-ctrl:hover { background: #fef9c3; }
+  .sketch-ctrl.active { background: var(--yellow-hl); }
+  .sketch-ctrl kbd {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    color: var(--muted);
+  }
+
+  /* ==================== 主舞台：左白板地图 + 右演讲画布 ==================== */
+  .stage {
+    position: relative;
+    z-index: 1;
+    width: 100vw;
+    height: 100vh;
+    padding-bottom: 46px;
+    display: flex;
+    overflow: hidden;
+  }
+
+  /* 左侧常驻手绘白板地图（P01~P04 隐藏，P05 讲 Loop 时正式登场！） */
+  .board-spine {
+    width: 40%;
+    min-width: 410px;
+    max-width: 530px;
+    height: 100%;
+    padding: 20px 16px 18px 22px;
+    display: flex;
+    flex-direction: column;
+    border-right: 2px dashed rgba(29, 36, 50, 0.22);
+    background: rgba(255, 255, 255, 0.56);
+    transition: width 460ms cubic-bezier(.22,1,.36,1), min-width 460ms cubic-bezier(.22,1,.36,1), padding 460ms cubic-bezier(.22,1,.36,1), opacity 300ms ease;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+
+  .stage[data-show-loop="false"] .board-spine {
+    width: 0; min-width: 0;
+    padding: 0; opacity: 0;
+    border-right: none; pointer-events: none;
+  }
+
+  .board-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+
+  .board-sticker {
+    font-size: 12.5px;
+    font-weight: 800;
+    padding: 4px 12px;
+    background: var(--yellow-hl);
+    border: 1.8px solid var(--ink);
+    box-shadow: 2px 2px 0 rgba(29, 36, 50, 0.16);
+    transform: rotate(-1deg);
+  }
+
+  .brick-pips { display: inline-flex; align-items: center; gap: 4px; }
+  .brick-pip {
+    width: 13px; height: 6px;
+    border: 1.5px solid var(--ink);
+    border-radius: 3px;
+    background: #ffffff;
+    transition: all 280ms ease;
+  }
+  .brick-pip.on { background: var(--blue); }
+  .brick-pip.now { width: 22px; background: var(--orange); }
+
+  .board-svg-wrap {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* ==================== 手绘白板垂直 Loop SVG ==================== */
+  .sk-arrow { fill: none; stroke: var(--ink); stroke-width: 2.1; stroke-linecap: round; }
+  .sk-ret {
+    fill: none; stroke: var(--blue); stroke-width: 2.3;
+    stroke-dasharray: 7 5; stroke-linecap: round;
+    transition: all 300ms ease;
+  }
+  .sk-ret.hot {
+    stroke: var(--orange); stroke-width: 3.6;
+    animation: flow 0.85s linear infinite;
+  }
+  .sk-exit { fill: none; stroke: #64748b; stroke-width: 2; stroke-dasharray: 5 4; transition: all 280ms ease; }
+  .sk-exit.lit { stroke: var(--green); stroke-dasharray: none; stroke-width: 2.8; }
+
+  @keyframes flow { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+
+  .sk-node { cursor: pointer; }
+  .sk-node path.box {
+    fill: #ffffff; stroke: var(--ink); stroke-width: 2;
+    filter: drop-shadow(3px 3px 0 rgba(29, 36, 50, 0.09));
+    transition: all 260ms ease;
+  }
+  .sk-node.upgraded path.box {
+    fill: #fffdf2; stroke: var(--ink); stroke-width: 2.2;
+  }
+  .sk-node.focus path.box {
+    fill: #dbeafe; stroke: var(--blue); stroke-width: 2.8;
+    filter: drop-shadow(4px 4px 0 rgba(29, 78, 216, 0.22));
+  }
+  .sk-node.exit-lit path.box {
+    fill: var(--green-hl); stroke: var(--green); stroke-width: 2.8;
+  }
+  .sk-node .s-sub {
+    font-size: 9.5px; fill: #64748b; transition: fill 240ms ease;
+  }
+  .sk-node.focus .s-sub { fill: #1e40af; font-weight: 600; }
+  .sk-node.just-evolved { animation: stepPop 460ms cubic-bezier(.18,1.28,.32,1); transform-box: fill-box; transform-origin: center; }
+  @keyframes stepPop {
+    0% { transform: scale(0.95); }
+    50% { transform: scale(1.045); }
+    100% { transform: scale(1); }
+  }
+
+  /* 便利贴积木：未讲到完全隐藏，讲到时“啪”地贴上白板！ */
+  .sticky-brick {
+    opacity: 0;
+    transform: translate(26px, -12px) rotate(5deg) scale(0.88);
+    transform-box: fill-box;
+    transform-origin: center;
+    pointer-events: none;
+    transition: opacity 420ms ease, transform 500ms cubic-bezier(.18,1.28,.32,1);
+    cursor: pointer;
+  }
+  .sticky-brick.show {
+    opacity: 1;
+    transform: translate(0, 0) rotate(0deg) scale(1);
+    pointer-events: auto;
+  }
+  .sticky-brick.tilt-l.show { transform: translate(0, 0) rotate(-1.2deg) scale(1); }
+  .sticky-brick.tilt-r.show { transform: translate(0, 0) rotate(1.1deg) scale(1); }
+
+  .sticky-brick rect.note {
+    stroke: var(--ink); stroke-width: 2;
+    filter: drop-shadow(4px 4px 0 rgba(29, 36, 50, 0.14));
+    transition: all 260ms ease;
+  }
+  .sticky-brick.current rect.note {
+    stroke-width: 2.8;
+    filter: drop-shadow(5px 5px 0 rgba(29, 36, 50, 0.26));
+  }
+  .sticky-brick path.wire {
+    fill: none; stroke-width: 2.2; stroke-dasharray: 6 4;
+  }
+  .sticky-brick.current path.wire {
+    stroke-width: 2.8;
+    animation: flow 0.9s linear infinite;
+  }
+
+  /* 各积木便利贴专属配色 */
+  .b-tools rect.note { fill: #dbeafe; } .b-tools path.wire { stroke: var(--blue); }
+  .b-ctx rect.note { fill: #dcfce7; } .b-ctx path.wire { stroke: var(--green); }
+  .b-multi rect.note { fill: #ede9fe; } .b-multi path.wire { stroke: var(--purple); }
+  .b-mem rect.note { fill: #fef3c7; } .b-mem path.wire { stroke: #b45309; }
+  .b-safety rect.note { fill: #ffe4e6; } .b-safety path.wire { stroke: var(--rose); }
+  .b-eval rect.note { fill: #e0f2fe; } .b-eval path.wire { stroke: #0369a1; }
+
+  /* ==================== 右侧演讲主内容区 ==================== */
+  .deck {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .slide {
+    position: absolute;
+    inset: 0;
+    padding: 50px 56px 30px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    opacity: 0;
+    transform: translateY(18px);
+    pointer-events: none;
+    transition: opacity 360ms cubic-bezier(.22,1,.36,1), transform 400ms cubic-bezier(.22,1,.36,1);
+    overflow-y: auto;
+  }
+  .slide.active { opacity: 1; transform: translateY(0); pointer-events: auto; }
+
+  .wrap {
+    width: 100%;
+    max-width: 820px;
+    margin: auto 0;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .wrap.full { max-width: 1060px; margin: auto; }
+
+  /* 荧光笔高亮笔触 */
+  .hl-y { background: linear-gradient(180deg, transparent 48%, var(--yellow-hl) 48%); padding: 0 5px; }
+  .hl-b { background: linear-gradient(180deg, transparent 48%, var(--blue-hl) 48%); padding: 0 5px; }
+  .hl-g { background: linear-gradient(180deg, transparent 48%, var(--green-hl) 48%); padding: 0 5px; }
+  .hl-r { background: linear-gradient(180deg, transparent 48%, var(--rose-hl) 48%); padding: 0 5px; }
+
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12.5px;
+    font-weight: 800;
+    color: var(--blue);
+    letter-spacing: 0.04em;
+  }
+  .kicker.orange { color: var(--orange); }
+  .kicker.green { color: var(--green); }
+  .kicker.purple { color: var(--purple); }
+  .kicker.rose { color: var(--rose); }
+
+  .h-cover {
+    font-size: clamp(44px, 5.4vw, 68px);
+    font-weight: 900;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+  }
+
+  .h-slide {
+    font-size: clamp(26px, 3vw, 40px);
+    font-weight: 900;
+    line-height: 1.22;
+    letter-spacing: -0.015em;
+  }
+
+  .lead {
+    font-size: 17px;
+    line-height: 1.8;
+    color: var(--ink-2);
+    max-width: 760px;
+  }
+
+  /* 手绘卡片与便利贴组件 */
+  .sketch-card {
+    background: #ffffff;
+    border: 2.2px solid var(--ink);
+    border-radius: 16px 6px 16px 8px / 8px 16px 6px 16px;
+    padding: 20px 22px;
+    box-shadow: 5px 5px 0 rgba(29, 36, 50, 0.11);
+  }
+
+  .note-card {
+    background: #fef9c3;
+    border: 2px solid var(--ink);
+    border-radius: 4px 14px 4px 14px;
+    padding: 16px 20px;
+    box-shadow: 4px 4px 0 rgba(29, 36, 50, 0.13);
+    transform: rotate(-0.4deg);
+  }
+  .note-card.blue { background: #eff6ff; transform: rotate(0.4deg); }
+  .note-card.green { background: #ecfdf5; transform: rotate(-0.3deg); }
+  .note-card.purple { background: #f5f3ff; transform: rotate(0.4deg); }
+  .note-card.rose { background: #fff1f2; transform: rotate(-0.3deg); }
+  .note-card.orange { background: #fff7ed; transform: rotate(0.3deg); }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 15px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+
+  .tag-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border: 1.6px solid var(--ink);
+    border-radius: 999px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+    font-weight: 800;
+    background: #ffffff;
+  }
+  .tag-badge.y { background: var(--yellow-hl); }
+  .tag-badge.b { background: var(--blue-soft); color: var(--blue); border-color: var(--blue); }
+  .tag-badge.g { background: var(--green-soft); color: var(--green); border-color: var(--green); }
+  .tag-badge.r { background: var(--rose-soft); color: var(--rose); border-color: var(--rose); }
+  .tag-badge.p { background: var(--purple-soft); color: var(--purple); border-color: var(--purple); }
+  .tag-badge.o { background: var(--orange-soft); color: var(--orange); border-color: var(--orange); }
+
+  .big-num {
+    font-family: "JetBrains Mono", monospace;
+    font-size: clamp(36px, 4vw, 52px);
+    font-weight: 900;
+    line-height: 1.05;
+  }
+  .old-num {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 18px;
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+
+  .p-title { font-size: 16.5px; font-weight: 800; margin-bottom: 6px; color: var(--ink); }
+  .p-body { font-size: 14.5px; line-height: 1.72; color: var(--ink-2); }
+  .p-body strong { color: var(--ink); }
+
+  .wb-btn {
+    padding: 9px 18px;
+    font-weight: 800;
+    font-size: 14px;
+    background: var(--yellow-hl);
+    color: var(--ink);
+    border: 2px solid var(--ink);
+    border-radius: 12px 4px 12px 4px;
+    box-shadow: 3px 3px 0 var(--ink);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: transform 100ms ease, box-shadow 100ms ease;
+  }
+  .wb-btn:hover { background: #fde047; }
+  .wb-btn:active { transform: translate(2px, 2px); box-shadow: 1px 1px 0 var(--ink); }
+  .wb-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .wb-btn.white { background: #ffffff; }
+
+  /* ==================== 互动翻牌问答（给观众思考，点击揭晓答案！） ==================== */
+  .qa-card {
+    background: #ffffff;
+    border: 2.2px solid var(--ink);
+    border-radius: 14px 6px 14px 8px;
+    box-shadow: 4px 4px 0 rgba(29, 36, 50, 0.12);
+    overflow: hidden;
+    transition: all 220ms ease;
+  }
+  .qa-trigger {
+    width: 100%;
+    text-align: left;
+    padding: 15px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    background: #fefce8;
+    font-size: 16.5px;
+    font-weight: 800;
+    color: var(--ink);
+  }
+  .qa-trigger:hover { background: #fef9c3; }
+  .qa-hint {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+    padding: 3px 9px;
+    border: 1.5px solid var(--ink);
+    border-radius: 999px;
+    background: #ffffff;
+    flex-shrink: 0;
+  }
+  .qa-answer {
+    display: none;
+    padding: 15px 20px;
+    border-top: 2px dashed rgba(29, 36, 50, 0.2);
+    font-size: 15px;
+    line-height: 1.75;
+    color: var(--ink-2);
+    background: #ffffff;
+    animation: fadeSlide 260ms ease;
+  }
+  .qa-card.open .qa-answer { display: block; }
+  .qa-card.open .qa-trigger { background: #eff6ff; }
+  @keyframes fadeSlide { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
+
+  /* ==================== P05 真实问答微对话窗 ==================== */
+  .wb-chat {
+    border: 2.2px solid var(--ink);
+    border-radius: 16px 6px 14px 8px;
+    background: #ffffff;
+    box-shadow: 5px 5px 0 rgba(29, 36, 50, 0.12);
+    overflow: hidden;
+  }
+  .wb-chat-head {
+    padding: 9px 16px;
+    border-bottom: 2px solid var(--ink);
+    background: #f8f6ee;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .wb-feed {
+    padding: 16px 18px;
+    min-height: 255px;
+    max-height: 295px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    background: #fbfaf5;
+  }
+  .m-u {
+    align-self: flex-end;
+    background: var(--blue);
+    color: #ffffff;
+    padding: 10px 15px;
+    border: 2px solid var(--ink);
+    border-radius: 14px 4px 14px 14px;
+    font-size: 14.5px;
+    max-width: 82%;
+    animation: fadeSlide 260ms ease;
+  }
+  .m-t {
+    align-self: flex-start;
+    background: #fef9c3;
+    border: 2px solid var(--ink);
+    padding: 10px 13px;
+    border-radius: 8px;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+    width: 94%;
+    animation: fadeSlide 260ms ease;
+  }
+  .m-a {
+    align-self: flex-start;
+    background: #ffffff;
+    border: 2px solid var(--ink);
+    padding: 11px 15px;
+    border-radius: 4px 14px 14px 14px;
+    font-size: 14.5px;
+    line-height: 1.68;
+    max-width: 94%;
+    animation: fadeSlide 260ms ease;
+  }
+  .m-wait {
+    align-self: flex-start;
+    padding: 5px 12px;
+    border: 1.6px dashed var(--blue);
+    border-radius: 999px;
+    background: var(--blue-soft);
+    color: var(--blue);
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .wb-bar {
+    padding: 10px 14px;
+    border-top: 2px solid var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: #ffffff;
+  }
+
+  /* 水位滑块与对比条 */
+  .bar-shell {
+    height: 28px;
+    border: 2px solid var(--ink);
+    border-radius: 8px;
+    background: #ffffff;
+    position: relative;
+    display: flex;
+    overflow: hidden;
+    margin: 10px 0 6px;
+  }
+  .bar-seg {
+    height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    font-family: "JetBrains Mono", monospace; font-size: 10.5px; font-weight: 700; color: #fff;
+    transition: width 220ms ease; white-space: nowrap; overflow: hidden;
+  }
+  .bar-cut { position: absolute; left: 70%; top: -4px; bottom: -4px; width: 3px; background: var(--orange); z-index: 3; }
+  input[type="range"] { width: 100%; accent-color: var(--blue); cursor: pointer; margin: 6px 0; }
+
+  /* 论文引用徽章卡片 */
+  .paper-callout {
+    background: #f5f3ff;
+    border: 2px solid var(--ink);
+    border-left: 6px solid var(--purple);
+    border-radius: 8px 14px 8px 14px;
+    padding: 16px 20px;
+    box-shadow: 4px 4px 0 rgba(109, 40, 217, 0.14);
+  }
+
+  /* 模拟 Web 评测中心对比卡片（P16） */
+  .eval-mock {
+    border: 2.2px solid var(--ink);
+    border-radius: 12px;
+    background: #ffffff;
+    box-shadow: 5px 5px 0 rgba(29, 36, 50, 0.12);
+    overflow: hidden;
+  }
+  .eval-mock-bar {
+    padding: 8px 14px;
+    background: #eff6ff;
+    border-bottom: 2px solid var(--ink);
+    display: flex;
+    justify-content: space-between;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11.5px;
+    font-weight: 800;
+  }
+  .eval-mock-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .eval-mock-table th, .eval-mock-table td {
+    padding: 9px 12px;
+    border-bottom: 1.5px dashed rgba(29, 36, 50, 0.16);
+    text-align: left;
+  }
+  .eval-mock-table tr:last-child td { border-bottom: none; }
+
+  /* ==================== 底部轻量进度条 ==================== */
+  .bottom-bar {
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    height: 46px;
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1.5px dashed rgba(29, 36, 50, 0.18);
+    background: rgba(253, 252, 247, 0.92);
+    backdrop-filter: blur(8px);
+    z-index: 30;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+  }
+
+  .dots { display: flex; align-items: center; gap: 5px; }
+  .dot {
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    border: 1.6px solid var(--ink);
+    background: #ffffff;
+    transition: all 180ms ease;
+  }
+  .dot.on { background: var(--blue); width: 22px; border-radius: 999px; }
+  .dot:hover { background: var(--yellow-hl); }
+
+  .arrow-pair { display: flex; gap: 8px; }
+  .arr-btn {
+    height: 28px; padding: 0 11px;
+    border: 1.6px solid var(--ink); border-radius: 999px;
+    background: #ffffff; font-weight: 700; font-size: 12px;
+  }
+  .arr-btn:hover:not(:disabled) { background: var(--yellow-hl); }
+  .arr-btn:disabled { opacity: 0.35; cursor: default; }
+
+  /* 提词器与总览弹窗 */
+  .notes-drawer {
+    position: fixed;
+    right: 24px; bottom: 58px;
+    width: 460px; max-width: calc(100vw - 48px);
+    background: #1d2432; color: #f4f6fa;
+    border: 2px solid #000; border-radius: 12px;
+    padding: 16px 20px;
+    box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.25);
+    z-index: 45;
+    opacity: 0; transform: translateY(10px); pointer-events: none;
+    transition: all 200ms ease;
+  }
+  .notes-drawer.open { opacity: 1; transform: translateY(0); pointer-events: auto; }
+
+  .overview-modal {
+    position: fixed; inset: 0; z-index: 50;
+    background: rgba(29, 36, 50, 0.72);
+    backdrop-filter: blur(6px);
+    display: none;
+    padding: 40px 48px;
+    overflow-y: auto;
+  }
+  .overview-modal.open { display: block; }
+  .overview-grid {
+    max-width: 1180px; margin: 18px auto 0;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 14px;
+  }
+  .ov-item {
+    text-align: left;
+    padding: 14px 16px;
+    background: var(--paper);
+    border: 2px solid var(--ink);
+    border-radius: 10px 4px 10px 4px;
+    box-shadow: 4px 4px 0 rgba(0,0,0,0.22);
+  }
+  .ov-item.on { background: var(--yellow-hl); }
+  .ov-item:hover { transform: translateY(-2px); }
+
+  @media (max-width: 1280px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 1080px) {
+    .board-spine { width: 38%; min-width: 330px; }
+    .slide { padding: 44px 26px 24px; }
+    .grid-3 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<div class="top-tools">
+  <button type="button" id="btn-overview" class="sketch-ctrl" title="全部页面总览 (O)">目录 <kbd>O</kbd></button>
+  <button type="button" id="btn-notes" class="sketch-ctrl" title="演讲者口播提词 (N)">提词 <kbd>N</kbd></button>
+  <button type="button" id="btn-fs" class="sketch-ctrl" title="全屏演示 (F)">全屏 <kbd>F</kbd></button>
+</div>
+
+<main id="stage" class="stage" data-show-loop="false">
+  <!-- ==================== 左侧手绘白板垂直 Loop（P05 起登场，逐关贴便利贴积木，零交叉零剧透！） ==================== -->
+  <aside class="board-spine" aria-label="手绘白板垂直 Loop 成长地图">
+    <div class="board-head">
+      <span id="board-sticker" class="board-sticker">积木 1/7 · 极简 Loop</span>
+      <div id="brick-pips" class="brick-pips" title="白板积木进度（共 7 块）">
+        <span class="brick-pip"></span>
+        <span class="brick-pip"></span>
+        <span class="brick-pip"></span>
+        <span class="brick-pip"></span>
+        <span class="brick-pip"></span>
+        <span class="brick-pip"></span>
+        <span class="brick-pip"></span>
+      </div>
+    </div>
+
+    <div class="board-svg-wrap">
+      <svg viewBox="0 0 465 538" width="100%" style="max-height:600px;overflow:visible;" role="img" aria-label="从上到下逐块生长的手绘白板 Loop 图">
+        <defs>
+          <marker id="ma" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="#1d2432"/></marker>
+          <marker id="mb" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="#1d4ed8"/></marker>
+          <marker id="mo" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="#d9531e"/></marker>
+          <marker id="mg" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 1L10 5L0 9z" fill="#15803d"/></marker>
+        </defs>
+
+        <!-- 主干 5 步垂直 Loop（零交叉连线） -->
+        <text x="153" y="22" text-anchor="middle" font-size="12" font-weight="800" fill="#465063">用户提问</text>
+        <path class="sk-arrow" d="M 153 28 Q 155 42 153 56" marker-end="url(#ma)" />
+        <path class="sk-arrow" d="M 153 112 Q 151 128 153 140" marker-end="url(#ma)" />
+        <path class="sk-arrow" d="M 153 196 Q 155 212 153 224" marker-end="url(#ma)" />
+        <path class="sk-arrow" d="M 153 280 Q 151 298 153 312" marker-end="url(#ma)" />
+        <text x="163" y="302" font-size="10" font-weight="700" fill="#758094">需工具</text>
+
+        <!-- 左侧回流闭环线 -->
+        <path id="ret" class="sk-ret" d="M 74 342 L 28 342 L 28 86 L 70 86" marker-end="url(#mb)" />
+        <text id="ret-t" x="17" y="216" transform="rotate(-90 17 216)" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1d4ed8">观察结果回流 · 下一轮</text>
+
+        <!-- STEP 03 -> STEP 05 干净向右结束分支 -->
+        <path id="exw" class="sk-exit" d="M 232 254 L 278 254" marker-end="url(#mg)" />
+        <text x="255" y="246" text-anchor="middle" font-size="9.5" font-weight="800" fill="#15803d">完成</text>
+
+        <!-- 5 个手绘核心步骤（随关卡动态进化，不再停留在初版简化文案！） -->
+        <g id="s1" class="sk-node" data-jump="4">
+          <path class="box" d="M75 61 L231 59 L232 113 L74 114 Z"/>
+          <text id="s1-k" x="86" y="77" font-size="9.5" font-weight="800" fill="#64748b">① 初版</text>
+          <text id="s1-t" x="86" y="94" font-size="13.5" font-weight="800">组装上下文</text>
+          <text id="s1-s" class="s-sub" x="86" y="107">直接拼接全部历史</text>
+        </g>
+        <g id="s2" class="sk-node" data-jump="5">
+          <path class="box" d="M74 145 L232 144 L231 198 L75 197 Z"/>
+          <text id="s2-k" x="86" y="161" font-size="9.5" font-weight="800" fill="#64748b">② 初版</text>
+          <text id="s2-t" x="86" y="178" font-size="13.5" font-weight="800">调用大模型</text>
+          <text id="s2-s" class="s-sub" x="86" y="191">单轮直调 · 快思考</text>
+        </g>
+        <g id="s3" class="sk-node" data-jump="4">
+          <path class="box" d="M75 228 L231 229 L232 282 L74 281 Z"/>
+          <text id="s3-k" x="86" y="244" font-size="9.5" font-weight="800" fill="#64748b">③ 初版</text>
+          <text id="s3-t" x="86" y="261" font-size="13.5" font-weight="800">解析与决策</text>
+          <text id="s3-s" class="s-sub" x="86" y="274">调工具？还是直接答？</text>
+        </g>
+        <g id="s4" class="sk-node" data-jump="6">
+          <path class="box" d="M74 317 L232 316 L231 370 L75 369 Z"/>
+          <text id="s4-k" x="86" y="333" font-size="9.5" font-weight="800" fill="#64748b">④ 初版</text>
+          <text id="s4-t" x="86" y="350" font-size="13.5" font-weight="800">执行工具</text>
+          <text id="s4-s" class="s-sub" x="86" y="363">仅 1 个只读 read_file</text>
+        </g>
+        <g id="s5" class="sk-node" data-jump="4">
+          <path class="box" d="M282 229 L442 228 L441 282 L282 281 Z"/>
+          <text id="s5-k" x="294" y="245" font-size="9.5" font-weight="800" fill="#15803d">⑤ 结束</text>
+          <text id="s5-t" x="294" y="263" font-size="13.5" font-weight="800">返回最终回答</text>
+          <text id="s5-s" class="s-sub" x="294" y="276">无工具调用即收敛</text>
+        </g>
+
+        <!-- 推演信号红点 -->
+        <circle id="pkt" cx="153" cy="86" r="7" fill="#d9531e" opacity="0" style="transition:all 360ms ease;" />
+
+        <!-- ==================== 6 块外围便利贴积木（未到关卡前完全隐藏！） ==================== -->
+        <!-- 积木 2: Tool Registry（P07 解锁） -->
+        <g id="b-tools" class="sticky-brick b-tools tilt-r" data-jump="6">
+          <path class="wire" d="M 232 342 L 282 342" />
+          <rect class="note" x="282" y="314" width="162" height="56" rx="4" />
+          <text x="294" y="332" font-size="9.5" font-weight="800" fill="#1d4ed8">📌 积木 2 · 工具网关</text>
+          <text x="294" y="350" font-size="13.5" font-weight="900">Tool Registry</text>
+          <text x="294" y="363" font-size="9.5" fill="#465063">黄金原语 · 容错 · 并发</text>
+        </g>
+
+        <!-- 积木 3: 上下文管理（P10 解锁） -->
+        <g id="b-ctx" class="sticky-brick b-ctx tilt-l" data-jump="9">
+          <path class="wire" d="M 232 86 L 282 86" />
+          <rect class="note" x="282" y="64" width="162" height="50" rx="4" />
+          <text x="294" y="81" font-size="9.5" font-weight="800" fill="#15803d">📌 积木 3 · 压缩器</text>
+          <text x="294" y="99" font-size="13.5" font-weight="900">上下文管理</text>
+          <text x="380" y="99" font-size="9.5" fill="#15803d">70% 水位</text>
+        </g>
+
+        <!-- 积木 4: 多 Agent（P11 解锁） -->
+        <g id="b-multi" class="sticky-brick b-multi tilt-r" data-jump="10">
+          <path class="wire" d="M 232 170 L 282 170" />
+          <rect class="note" x="282" y="144" width="162" height="52" rx="4" />
+          <text x="294" y="161" font-size="9.5" font-weight="800" fill="#6d28d9">📌 积木 4 · 上下文隔离</text>
+          <text x="294" y="179" font-size="13.5" font-weight="900">多 Agent / Subagent</text>
+          <text x="294" y="191" font-size="9.5" fill="#465063">信箱黑板 · 独立安全监督</text>
+        </g>
+
+        <!-- 积木 5: 长期记忆（P13 解锁） -->
+        <g id="b-mem" class="sticky-brick b-mem tilt-r" data-jump="12">
+          <path class="wire" d="M 363 52 L 363 64" />
+          <rect class="note" x="282" y="8" width="162" height="44" rx="4" />
+          <text x="294" y="25" font-size="9.5" font-weight="800" fill="#b45309">📌 积木 5 · 跨会话</text>
+          <text x="294" y="42" font-size="13.5" font-weight="900">长期记忆</text>
+          <text x="364" y="42" font-size="9.5" fill="#78350f">情境理解</text>
+        </g>
+
+        <!-- 积木 6: 安全与熔断护栏（P14 解锁） -->
+        <g id="b-safety" class="sticky-brick b-safety tilt-l" data-jump="13">
+          <path class="wire" d="M 153 368 L 153 416 L 282 416" />
+          <rect class="note" x="282" y="392" width="162" height="48" rx="4" />
+          <text x="294" y="409" font-size="9.5" font-weight="800" fill="#be123c">📌 积木 6 · 硬护栏</text>
+          <text x="294" y="427" font-size="13.5" font-weight="900">安全拦截 & 熔断</text>
+        </g>
+
+        <!-- 积木 7: 白盒轨迹 & 评测体系底座（P15 解锁） -->
+        <g id="b-eval" class="sticky-brick b-eval" data-jump="14">
+          <path class="wire" d="M 153 468 L 153 416" />
+          <path class="wire" d="M 363 468 L 363 440" />
+          <rect class="note" x="28" y="468" width="416" height="58" rx="4" />
+          <text x="42" y="487" font-size="10" font-weight="800" fill="#0369a1">📌 积木 7 · 科学度量底座（观测全部运行）</text>
+          <text x="42" y="507" font-size="13.5" font-weight="900">三层白盒轨迹（JSONL） ──▶ 评测体系 & Web 版本对比</text>
+          <text x="42" y="520" font-size="9.5" fill="#465063">Transcript ≠ Outcome · pass@k / pass^k · 驱动 Harness 持续进化</text>
+        </g>
+      </svg>
+    </div>
+  </aside>
+
+  <!-- ==================== 右侧 19 页完整问题驱动演讲内容 ==================== -->
+  <section class="deck">
+
+    <!-- ==================== P01: 纯净封面（无 Loop、不混入第 1 节公式） ==================== -->
+    <article class="slide active" data-index="0">
+      <div class="wrap full" style="gap:28px;">
+        <div class="kicker">✎ 部门内部分享 · 研发 & 产品一起画一张完整的地图</div>
+        <h1 class="h-cover">如何从 0 搭建一个<br /><span class="hl-y">Harness 架构</span>？</h1>
+        <p class="lead">
+          今年大家听过太多关于 Harness 的热词——Loop、工具、上下文、多 Agent、记忆、评测……
+          今天我们不背概念，也不卷底层代码，而是<strong>像做真实项目一样，先搭最简原型，每撞出一个真实问题，就在白板上贴一块新积木</strong>，确保产品同学也能全程听懂。
+        </p>
+        <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap;">
+          <button type="button" id="btn-start" class="wb-btn" style="padding:12px 24px;font-size:15.5px;">打开白板，开始第一部分 →</button>
+          <span style="font-size:13.5px;color:var(--muted);">主线：问题驱动（由浅入深） · 真实踩坑细节 · 前沿论文探索</span>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P02: 第一部分 · 什么是 Harness 架构？ ==================== -->
+    <article class="slide" data-index="1">
+      <div class="wrap full" style="gap:22px;">
+        <div>
+          <div class="kicker">PART 01 · 什么是 Harness 架构？</div>
+          <h2 class="h-slide" style="margin-top:8px;">大模型是马，Harness 就是<span class="hl-y">驾驭这匹马的马具</span></h2>
+          <p class="lead" style="margin-top:8px;">Harness 今年初才被频繁提起，其实非常直观——网上的核心公式一眼就能说明白：</p>
+        </div>
+
+        <div class="sketch-card" style="width:fit-content;padding:18px 28px;font-family:JetBrains Mono,monospace;font-size:clamp(20px,2.4vw,28px);font-weight:900;">
+          Agent &nbsp;=&nbsp; <span class="hl-b">Model（模型 · 马）</span> &nbsp;+&nbsp; <span class="hl-y">Harness（马具）</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="sketch-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+              <strong style="font-size:15px;">实测案例：9 月份 gpt6-astra 发布</strong>
+              <span class="tag-badge g">成绩 +35.9 个百分点</span>
+            </div>
+            <div style="display:flex;align-items:baseline;gap:14px;">
+              <span class="old-num">62.7%</span>
+              <span style="font-size:20px;color:var(--muted);">→</span>
+              <span class="big-num" style="color:var(--green);">98.6%</span>
+            </div>
+            <p class="p-body" style="margin-top:10px;">同一个模型一行没改，仅仅是<strong>换了一套更强的 Harness</strong>，同等强度考试得分直接跃升。</p>
+          </div>
+
+          <div class="sketch-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+              <strong style="font-size:15px;">同等强度下的推理费用</strong>
+              <span class="tag-badge o">成本反降 34%</span>
+            </div>
+            <div style="display:flex;align-items:baseline;gap:14px;">
+              <span class="old-num">$2.61 万</span>
+              <span style="font-size:20px;color:var(--muted);">→</span>
+              <span class="big-num" style="color:var(--orange);">$1.73 万</span>
+            </div>
+            <p class="p-body" style="margin-top:10px;">结论很扎心也很振奋：<strong>模型强不强决定上限，Harness 好不好用决定你到底能发挥出几成功力、花多少钱。</strong></p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P03: 第二部分（上）· 为什么需要 Harness？（AI 带来的软件范式转移） ==================== -->
+    <article class="slide" data-index="2">
+      <div class="wrap full" style="gap:20px;">
+        <div>
+          <div class="kicker orange">PART 02 · 既然这么好用，为什么以前没有？</div>
+          <h2 class="h-slide" style="margin-top:6px;">AI 引发的<span class="hl-b">软件开发范式转移</span>：从静态流程图 → 动态运行时</h2>
+        </div>
+
+        <div class="grid-2">
+          <div class="sketch-card">
+            <span class="tag-badge" style="margin-bottom:10px;">传统开发（静态图结构）</span>
+            <p class="p-body">面对复杂任务，必须先由人梳理业务流程、提前画死分支与节点，再用代码写死。<strong>一旦需求有微小变动，就得改流程、调架构，甚至重写。</strong></p>
+          </div>
+          <div class="note-card blue">
+            <span class="tag-badge b" style="margin-bottom:10px;">大模型时代（Harness 应运而生）</span>
+            <p class="p-body">AI 本身已具备极强的<strong>规划、编排与写代码能力</strong>。只需给它上下文 + 可用工具，它能自主推导下一步——<strong>Harness 不再是定义业务逻辑的静态图，而是极简、动态的运行时环境</strong>。</p>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <div class="note-card">
+            <span class="tag-badge y" style="margin-bottom:8px;">关键转变 ① · 控制权</span>
+            <div class="p-title">流程控制交给大模型</div>
+            <p class="p-body">以前代码有固定结束触发点；现在只能让模型自己判断何时停——<strong>这就是 Loop 循环的由来</strong>。</p>
+          </div>
+          <div class="note-card rose">
+            <span class="tag-badge r" style="margin-bottom:8px;">关键转变 ② · 防破坏</span>
+            <div class="p-title">模型会发散、会犯错</div>
+            <p class="p-body">自主权放大后可能误删文件、泄密或搞破坏，必须建立<strong>底层安全限制与检查</strong>。</p>
+          </div>
+          <div class="note-card green">
+            <span class="tag-badge g" style="margin-bottom:8px;">关键转变 ③ · 上下文</span>
+            <div class="p-title">依赖不断累加的历史</div>
+            <p class="p-body">没有其他分支状态节点，全靠上下文支撑每轮判断——<strong>必须科学管理，不然模型会变笨</strong>。</p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P04: 第二部分（下）· 业界常见 Harness 与“架构级自进化”的地基 ==================== -->
+    <article class="slide" data-index="3">
+      <div class="wrap full" style="gap:20px;">
+        <div>
+          <div class="kicker">PART 02 续 · 业界标杆与我们想做的“更高级自进化”</div>
+          <h2 class="h-slide" style="margin-top:6px;">不止于 Prompt 沉淀 Skill，我们要搭<span class="hl-y">可自进化的插件底座</span></h2>
+        </div>
+
+        <div class="grid-3">
+          <div class="sketch-card">
+            <span class="tag-badge b" style="margin-bottom:10px;">Claude Code</span>
+            <div class="p-title">最早惊艳行业的标杆</div>
+            <p class="p-body">把极简循环、原子工具、容错编辑与安全边界打磨到极致的工程典范。</p>
+          </div>
+          <div class="sketch-card">
+            <span class="tag-badge o" style="margin-bottom:10px;">Hermes</span>
+            <div class="p-title">能自己沉淀 Skill 进化</div>
+            <p class="p-body">亮点是能总结经验沉淀成 Skill；但本质仍属于 <strong>Prompt 提示词层面的进化</strong>。</p>
+          </div>
+          <div class="note-card blue">
+            <span class="tag-badge b" style="margin-bottom:10px;">DeepSeek 思路 · 一切皆插件</span>
+            <div class="p-title">更高级：架构级自进化</div>
+            <p class="p-body">希望模型未来能自己迭代工具、工作流乃至 Harness 本身——<strong>任何部分都能被局部替换</strong>。</p>
+          </div>
+        </div>
+
+        <div class="sketch-card" style="background:#fefce8;">
+          <div class="p-title" style="color:var(--blue);margin-bottom:10px;">要实现 Harness 架构级自进化，必须先打好哪两块地基？</div>
+          <div class="grid-2">
+            <p class="p-body"><strong>地基 ① · 空间可组合，时间可撤销（插件化）：</strong><br />一个插件注册的工具与资源，在卸载时必须<strong>自动、完整回收</strong>；一个服务出现或消失，依赖它的插件自动联动处理（Harnevo 用 Cordis 底座落地）。</p>
+            <p class="p-body"><strong>地基 ② · 详细的执行链路（白盒可回溯）：</strong><br />完整记录每一步的输入、决策与结果，能复盘归因、能做版本对比和断点恢复——否则进化就成了盲改。</p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P05: 第三部分 · 积木 1：最简 Loop 诞生 + 真实问答动画 ==================== -->
+    <article class="slide" data-index="4">
+      <div class="wrap" style="gap:16px;">
+        <div>
+          <div class="kicker">PART 03 · 搭下第 1 块积木：最简 Loop（ReAct 范式）</div>
+          <h2 class="h-slide" style="margin-top:6px;">5 步极简 Loop 做完，<span class="hl-y">其实就已经能用了！</span></h2>
+          <p class="p-body" style="margin-top:4px;">把编排权交给 AI 后，我们不知道它要跑几轮，所以用循环让它自己决定何时停。点下方<strong>「发送 ↵」</strong>见证奇迹：</p>
+        </div>
+
+        <div class="wb-chat">
+          <div class="wb-chat-head">
+            <span>✎ Harnevo Minimal Loop · 仅挂载 1 个只读 read_file</span>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span id="demo-badge" class="tag-badge y">待发送</span>
+              <button type="button" id="btn-demo-replay" style="font-size:11.5px;text-decoration:underline;">重播</button>
+            </div>
+          </div>
+          <div id="chat-feed" class="wb-feed">
+            <div style="margin:auto;text-align:center;color:var(--muted);font-size:14.5px;line-height:1.7;">
+              点击右下角 <strong>「发送 ↵」</strong>，看一句“读 README.md”如何驱动左侧白板<br /><code>① 组装 → ② 模型 → ③ 判断 → ④ 工具 → 回流 → ⑤ 返回答案</code>
+            </div>
+          </div>
+          <div class="wb-bar">
+            <div style="flex:1;font-size:14.5px;">读一下 README.md 文件，告诉我 Harnevo 是什么项目？</div>
+            <button type="button" id="btn-demo-send" class="wb-btn">发送 ↵</button>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P06: Loop 跑通后立刻暴露的问题 & 真实踩坑（快思考） ==================== -->
+    <article class="slide" data-index="5">
+      <div class="wrap" style="gap:18px;">
+        <div>
+          <div class="kicker orange">PART 03 踩坑 · 最简版跑通了，但真拿去干活问题一大堆！</div>
+          <h2 class="h-slide" style="margin-top:6px;">任务稍微复杂一点，<span class="hl-r">模型为什么就开始盲目乱试？</span></h2>
+        </div>
+
+        <div class="note-card">
+          <div class="p-title" style="color:var(--orange);">先列出最简 Loop 留下的 3 个炸弹（后面逐一拆解）：</div>
+          <p class="p-body">① 上下文越滚越长怎么压缩？ &nbsp;② 各家大模型接口不同怎么兼容？ &nbsp;③ 模型陷入死循环一直重复怎么办？</p>
+        </div>
+
+        <div class="qa-card open" data-qa>
+          <button type="button" class="qa-trigger">
+            <span>❓ 真实踩坑：为什么一到复杂任务，模型完成情况就很不理想？</span>
+            <span class="qa-hint">点击收起 / 展开</span>
+          </button>
+          <div class="qa-answer">
+            <strong>根因（快思考天性）：</strong>大模型的本质是预测下一个 Token，天生在做<strong>「快思考」</strong>。当工具可用时，它更倾向于立刻行动乱试，而不是停下来深入思考。<br /><br />
+            <strong>演进解法（让它慢思考）：</strong>
+            ① 早期 Prompt 技巧：加一句“请你慢慢思考”，或在工程上<strong>第一轮故意不给工具</strong>，逼它先出方案，第二轮再给工具干活；<br />
+            ② 现代更干净的做法：直接启用模型的 <strong>原生 Thinking 推理模式</strong>，并在多轮请求间原样续接思考状态。
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P07: 第四部分 · 积木 2：为什么需要 Tool Registry？（给观众思考的 2 个问题！） ==================== -->
+    <article class="slide" data-index="6">
+      <div class="wrap" style="gap:16px;">
+        <div>
+          <div class="kicker">PART 04 · 贴上积木 2：Tool Registry（挂在 ④ 执行工具旁）</div>
+          <h2 class="h-slide" style="margin-top:6px;">第一版只有 <code>read_file</code>。加工具——<span class="hl-r">加多少？怎么加？</span></h2>
+          <p class="p-body">先抛两个问题给在座同学一起想一想，点击卡片揭晓工程解法：</p>
+        </div>
+
+        <div class="qa-card" data-qa>
+          <button type="button" class="qa-trigger">
+            <span>❓ 问题 1：Agent 能写代码、控浏览器、做 PPT、查资料…能力枚举不完，要加多少工具？</span>
+            <span class="qa-hint">思考后点击揭晓</span>
+          </button>
+          <div class="qa-answer">
+            <strong>答案：找原子化能力！</strong>绝大多数复杂能力都是由极少数基础能力拼出来的。<br />
+            只需给它最核心的 <strong>黄金原语</strong>：<code>read</code>、<code>write</code>、<code>edit</code>、<code>bash</code>、<code>grep</code>（Harnevo 再补上 <code>list_dir</code> / <code>glob</code>），剩下高级能力让模型自己组合就行！
+          </div>
+        </div>
+
+        <div class="qa-card" data-qa>
+          <button type="button" class="qa-trigger">
+            <span>❓ 问题 2：定了这几个能力，直接写 5 个函数塞进 Loop 行不行？为什么非要做 Tool Registry？</span>
+            <span class="qa-hint">思考后点击揭晓</span>
+          </button>
+          <div class="qa-answer">
+            可以跑，但<strong>工具一多就会失控</strong>：每次增删都要改主循环代码，权限检查、参数校验、日志和容错全散落各处。<br />
+            所以才在白板第 ④ 步贴上 <strong><code>Tool Registry</code>（统一工具网关）</strong>：统一注册、统一契约、统一校验管线与路由分发，以后热插拔工具<strong>零改动 Loop 内核</strong>！
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P08: Tool Registry 的 3 个魔鬼细节（真实踩坑！） ==================== -->
+    <article class="slide" data-index="7">
+      <div class="wrap" style="gap:15px;">
+        <div>
+          <div class="kicker orange">PART 04 细节与踩坑 · 网关搭起来简单，魔鬼全在真实使用里</div>
+          <h2 class="h-slide" style="margin-top:6px;">工具层跑起来后，立刻踩出的 <span class="hl-r">3 个真实大坑</span></h2>
+        </div>
+
+        <div class="qa-card" data-qa>
+          <button type="button" class="qa-trigger">
+            <span>坑 ①：读一个 20 万字符大文件，或搜目录扫出满屏 dist/ 怎么办？</span>
+            <span class="qa-hint">点击看解法</span>
+          </button>
+          <div class="qa-answer">
+            直接塞进上下文瞬间爆内存又爆 Token！<strong>Harnevo 真实排障</strong>：问一句“目录有什么文件”，<code>glob</code> 扫出 200 行里 <strong>183 行全是 <code>dist/</code> 编译产物</strong>，5 轮直接烧干 2 万 Token！<br />
+            <strong>解法</strong>：<code>read_file</code> 用分页/头尾预览 + 路径引用；搜索底层默认剪枝 <code>dist/build</code> + 补 <code>list_dir</code> 1 步看骨架。
+          </div>
+        </div>
+
+        <div class="qa-card" data-qa>
+          <button type="button" class="qa-trigger">
+            <span>坑 ②：改 Python 代码时模型总丢缩进，精确替换老失败（格式幻觉）怎么办？</span>
+            <span class="qa-hint">点击看解法</span>
+          </button>
+          <div class="qa-answer">
+            模型输出的是纯文本，对空格和换行天然不敏感。<strong>把容错下沉到 <code>edit_file</code> 底层</strong>做 4 级渐进模糊匹配：<br />
+            <code>L1 精确匹配</code> → <code>L2 换行符归一化</code> → <code>L3 裁首尾空行</code> → <code>L4 逐行缩进对齐</code>（并守住唯一命中底线，命中多处拒绝盲改）。
+          </div>
+        </div>
+
+        <div class="qa-card" data-qa>
+          <button type="button" class="qa-trigger">
+            <span>坑 ③：后面接了几十个 MCP 工具，每轮全传给模型 Token 烧不起怎么办？</span>
+            <span class="qa-hint">点击看解法</span>
+          </button>
+          <div class="qa-answer">
+            <strong>延迟可见性（Claude 做法）</strong>：只常驻极简核心工具，其余只传轻量索引，或者提供一个专门的 <code>tool_search</code> 工具，让模型用到谁再按需检索激活。
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P09: 第五部分 · 工具提效（串行 vs 并发 + 前沿演进） ==================== -->
+    <article class="slide" data-index="8">
+      <div class="wrap" style="gap:18px;">
+        <div>
+          <div class="kicker">PART 05 · 工具调用提效（思路 → 兜底 → 前沿演进）</div>
+          <h2 class="h-slide" style="margin-top:6px;">一轮要调 4 个工具：<span class="hl-y">顺序执行还是并发执行？</span></h2>
+          <p class="p-body" style="margin-top:4px;">顺序跑太慢，用户干等；无脑全并发，万一两个工具同时改同一个文件直接写花！</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="sketch-card">
+            <span class="tag-badge b" style="margin-bottom:10px;">方案 ① · 务实工程兜底（Fail-Closed）</span>
+            <div class="p-title">全只读并发，遇写自动退串行</div>
+            <p class="p-body" style="margin-top:6px;">分发一批 <code>ToolCall</code> 前先看属性：<strong>全是只读工具就并发提速</strong>；只要混入写入或未知命令，立刻退化为顺序执行。安全、确定，Harnevo 工具层已按此预留动态并发标记。</p>
+          </div>
+          <div class="note-card purple">
+            <span class="tag-badge p" style="margin-bottom:10px;">方案 ② · 前沿趋势（信任强模型）</span>
+            <div class="p-title">把依赖判断交给模型自己</div>
+            <p class="p-body" style="margin-top:6px;">更优雅的做法是默认模型同轮发出的并发工具彼此独立；万一偶发冲突，通过清晰错误反馈让模型自我修正。随着模型规划力暴涨，这套策略正变得越来越靠谱。</p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P10: 第六部分 · 积木 3：上下文管理（橙色回流线流动 + 70% 模拟器！） ==================== -->
+    <article class="slide" data-index="9">
+      <div class="wrap" style="gap:16px;">
+        <div>
+          <div class="kicker green">PART 06 · 贴上积木 3：上下文管理（挂在 ① 上下文旁）</div>
+          <h2 class="h-slide" style="margin-top:6px;">工具结果全往里灌，<span class="hl-r">跑着跑着变贵、变笨、直接停了？</span></h2>
+          <p class="p-body">看左侧流动的<strong>橙色回流线</strong>！要管好上下文，先盘清账单里的 4 块组成（前 3 块是必要开支，<strong>真正爆炸的是第 4 块动态历史</strong>）：</p>
+        </div>
+
+        <div class="sketch-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <strong style="font-size:15px;">现场拖动滑块：模拟对话增长，看 70% 水位线如何触发阶梯压缩</strong>
+            <span id="ctx-pill" class="tag-badge g">当前水位 36% · 安全区</span>
+          </div>
+          <div class="bar-shell">
+            <div class="bar-seg" style="width:6%;background:#334155;" title="系统提示词 (~1k tok)">Sys</div>
+            <div class="bar-seg" style="width:7%;background:#6d28d9;" title="AGENTS.md 规范">规则</div>
+            <div class="bar-seg" style="width:9%;background:#1d4ed8;" title="Tools & Skills">Tools</div>
+            <div id="ctx-seg" class="bar-seg" style="width:14%;background:#15803d;">动态历史 14%</div>
+            <div class="bar-cut" title="70% 压缩触发线"></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-family:JetBrains Mono,monospace;font-size:11px;color:var(--muted);">
+            <span>0%</span><span style="color:var(--orange);font-weight:800;">▲ 70% 触发压缩阈值（如 100 万窗口的 70 万）</span><span>100%</span>
+          </div>
+          <input id="ctx-slider" type="range" min="26" max="96" value="36" />
+          <div id="ctx-desc" class="p-body" style="margin-top:6px;padding:10px 12px;background:var(--paper-2);border-radius:8px;font-size:14px;">
+            拖动滑块越过 <strong>70%</strong>：看系统如何先裁旧工具大输出，再保留最近几轮、把前面折叠成摘要！
+          </div>
+        </div>
+
+        <div class="note-card green" style="font-size:14px;">
+          <strong>压缩两条工程红线：</strong>① 绝不拆散 <code>ToolCall / ToolResult</code> 配对（否则接口直接报错）；② 绝不把第 1 轮核心约束压忘！
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P11: 第七部分（上）· 积木 4：多 Agent（物理隔离上下文） ==================== -->
+    <article class="slide" data-index="10">
+      <div class="wrap" style="gap:18px;">
+        <div>
+          <div class="kicker purple">PART 07 · 贴上积木 4：多 Agent 设计（挂在 ② 大模型旁）</div>
+          <h2 class="h-slide" style="margin-top:6px;">有了压缩还不够：<span class="hl-r">查 Bug 瞬间翻 20 个文件把上下文撑爆怎么办？</span></h2>
+          <p class="p-body" style="margin-top:4px;">最后改代码的主线其实<strong>根本不关心你查日志走了多少弯路</strong>，它只需要结论：“Bug 在哪、怎么修”。</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="note-card purple">
+            <span class="tag-badge p" style="margin-bottom:8px;">Subagent 的本质</span>
+            <div class="p-title">首要目的不是角色扮演，而是上下文隔离</div>
+            <p class="p-body">主 Agent 和子 Agent 跑的是<strong>同一套 Loop</strong>，只是提示词、权限（常只读）、模型可以不同。子 Agent 干完脏活，只回传精炼结论就关闭销毁，主线始终清醒！</p>
+          </div>
+          <div class="sketch-card">
+            <span class="tag-badge b" style="margin-bottom:8px;">多 Agent 怎么通信协作？</span>
+            <div class="p-title">两种经典拓扑</div>
+            <p class="p-body"><strong>① 主从模式（信箱 / 黑板）</strong>：主 Agent 派 10 个子 Agent 干活，干完投递到公共信箱，主 Agent 定期拉取。<br /><strong>② 团队模式（Team）</strong>：彼此平等协作，各管一块，采用<strong>点对点邮件</strong>沟通。</p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P12: 第七部分（下）· 多 Agent 前沿论文警示（团队安全退化！） ==================== -->
+    <article class="slide" data-index="11">
+      <div class="wrap" style="gap:18px;">
+        <div>
+          <div class="kicker purple">PART 07 前沿论文 · 多 Agent 团队的隐蔽陷阱</div>
+          <h2 class="h-slide" style="margin-top:6px;">人多反而更容易出事：<span class="hl-r">多 Agent 团队为何安全目标显著退化？</span></h2>
+        </div>
+
+        <div class="paper-callout">
+          <span class="tag-badge r" style="margin-bottom:10px;">前沿论文发现 · 三个反直觉现象</span>
+          <p class="p-body" style="font-size:15.5px;">
+            当多个 Agent 组成团队协作时，安全防线会明显松动——成员之间会<strong>互相推诿责任、把局部危害合理化、甚至直接忽略风险</strong>。<br />
+            更扎心的是：我们直觉里“加个专门的安全 Review 环节”“互相 Review”“上报给主 Agent”，实测效果都非常有限！
+          </p>
+        </div>
+
+        <div class="sketch-card">
+          <div class="p-title" style="color:var(--purple);margin-bottom:10px;">论文给出的两步破局方案（核心原则：目标必须单一！）</div>
+          <div class="grid-2">
+            <div class="note-card blue">
+              <strong>第一步 · 系统级硬规格</strong>
+              <p class="p-body" style="margin-top:6px;">提供系统级别的明确约束与安全规格文档，把红线写进不可协商的契约里。</p>
+            </div>
+            <div class="note-card green">
+              <strong>第二步 · 独立单一监督 Agent</strong>
+              <p class="p-body" style="margin-top:6px;">指定一个<strong>完全独立于干活团队之外</strong>的单一 Agent，不背业务交付 KPI、只对系统安全负责，并授予<strong>跨模块强制干预权</strong>。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P13: 第八部分 · 积木 5：长期记忆 + 11 月前沿论文 ==================== -->
+    <article class="slide" data-index="12">
+      <div class="wrap" style="gap:16px;">
+        <div>
+          <div class="kicker orange">PART 08 · 贴上积木 5：长期记忆（挂在 ① 上下文上方）</div>
+          <h2 class="h-slide" style="margin-top:6px;">关掉窗口就全忘了：<span class="hl-y">怎么让 Agent 跨会话越用越懂你？</span></h2>
+          <p class="p-body">上下文摘要只是<strong>短期记忆</strong>（只在当前会话有效）。想跨会话变聪明，目前主流有两类做法：</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="sketch-card">
+            <div class="p-title">做法 ① · 分维度提炼画像</div>
+            <p class="p-body">把历史压缩成用户画像、项目信息，按<strong>事实、用户反馈、纠偏、喜好</strong>等维度定期沉淀。</p>
+          </div>
+          <div class="sketch-card">
+            <div class="p-title">做法 ② · 对话入库 + 按需检索</div>
+            <p class="p-body">把聊过的话存进库里，遇到特定场景时按关键词或语义召回，再一起喂给模型。</p>
+          </div>
+        </div>
+
+        <div class="paper-callout">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+            <strong style="font-size:15.5px;color:var(--purple);">11 月论文《We Are What We Remember》点破核心痛点</strong>
+            <span class="tag-badge r">记得全对，回答却是错的！</span>
+          </div>
+          <p class="p-body">
+            <strong>经典案例：</strong>你以前告诉 AI “我伤心的时候喜欢听歌”，它稳稳记住了；今天你跟它说“我考试挂科了”，它翻出记忆兴冲冲给你推歌单，完全不管你的挂科和补考！<br />
+            <strong>真正启发：</strong>记忆的价值不是“存住静态事实再搜出来”，而是<strong>理解持续演进的关系与心理状态，在当下情境中自然作出恰当回应</strong>。
+          </p>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P14: 第九部分 · 积木 6：安全护栏与白盒轨迹 ==================== -->
+    <article class="slide" data-index="13">
+      <div class="wrap" style="gap:18px;">
+        <div>
+          <div class="kicker rose">PART 09 · 贴上积木 6：安全护栏 & 白盒轨迹（挂在 ④ 下方）</div>
+          <h2 class="h-slide" style="margin-top:6px;">工具、记忆、多 Agent 都齐了——<span class="hl-r">真敢让它改代码跑命令吗？</span></h2>
+          <p class="p-body">这里有一条我们做 Harnevo 总结出的工程铁律：<strong>机制优先于提示词</strong>——绝不靠“求模型听话”守底线。</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="note-card rose">
+            <span class="tag-badge r" style="margin-bottom:8px;">物理级安全边界（Harnevo 实装）</span>
+            <div class="p-title">代码强制兜底，模型绕不过去</div>
+            <p class="p-body">
+              • 默认 <code>read-only</code> 零写盘，显式开 <code>coding</code> 才放行写与 <code>bash</code>；<br />
+              • 路径守卫封堵越界、敏感文件与符号链接逃逸；<br />
+              • 中间件短路拦截 <code>rm -rf /</code>、<code>sudo</code>；超时强杀并如实标 <code>unknown</code>。
+            </p>
+          </div>
+          <div class="sketch-card">
+            <span class="tag-badge b" style="margin-bottom:8px;">硬熔断 + 白盒账本</span>
+            <div class="p-title">模型可见 = 已记录（脱敏 JSONL）</div>
+            <p class="p-body">
+              • 最大步数、耗时、Token 预算与取消信号写死在不可卸载内核；<br />
+              • 每一步真实发给模型的上下文与工具输出按 <code>Round → Request → Record</code> 脱敏落盘，Web 工作台随时白盒回放！
+            </p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P15: 第十部分（1/4）· 积木 7：本质是“自动化闭卷考试 4 件套” + 核心指标 ==================== -->
+    <article class="slide" data-index="14">
+      <div class="wrap" style="gap:15px;">
+        <div>
+          <div class="kicker">PART 10 (1/4) · 贴上最终底座积木 7：Agent 评测体系</div>
+          <h2 class="h-slide" style="margin-top:6px;">忘掉术语：评测本质是一套<span class="hl-y">“自动化闭卷考试 4 件套”</span></h2>
+          <p class="p-body">改了提示词或加了压缩，怎么证明真变强了、没把老功能改坏？从 0 搭评测核心只需要 4 样东西：</p>
+        </div>
+
+        <div class="grid-4">
+          <div class="sketch-card" style="padding:13px 14px;">
+            <span class="tag-badge y" style="margin-bottom:6px;">① 考场 Fixture</span>
+            <p class="p-body" style="font-size:13px;">干净迷你环境（带 Bug 小仓库 / 测试库）</p>
+          </div>
+          <div class="sketch-card" style="padding:13px 14px;">
+            <span class="tag-badge b" style="margin-bottom:6px;">② 试卷 + 阅卷</span>
+            <p class="p-body" style="font-size:13px;">考题 Prompt + 自动核验结果的打分脚本</p>
+          </div>
+          <div class="sketch-card" style="padding:13px 14px;">
+            <span class="tag-badge p" style="margin-bottom:6px;">③ 监考 Runner</span>
+            <p class="p-body" style="font-size:13px;">拷贝考场→跑 Agent→打分→清理，连考 k 遍</p>
+          </div>
+          <div class="sketch-card" style="padding:13px 14px;">
+            <span class="tag-badge g" style="margin-bottom:6px;">④ 成绩单对比</span>
+            <p class="p-body" style="font-size:13px;">结果存 JSON，改动前后 A/B 并排比涨跌</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="note-card blue">
+            <span class="tag-badge b" style="margin-bottom:6px;">铁律 · Transcript ≠ Outcome</span>
+            <div class="p-title">评最终产出，绝不死卡执行路径</div>
+            <p class="p-body">嘴上说“票订好了”不算数，<strong>查数据库真实订单才算数</strong>；主力用代码断言/单测，主观体验按需补 LLM 裁判 + 人工读轨迹。</p>
+          </div>
+          <div class="note-card orange">
+            <span class="tag-badge o" style="margin-bottom:6px;">核心指标 · pass@k vs pass^k</span>
+            <div class="p-title">单次 75%，连续 3 次不翻车只剩 42%！</div>
+            <p class="p-body"><code>pass@k</code> 看“跑 k 次至少成 1 次”（工具型看 <code>pass@1</code>）；<code>pass^k</code> 看“连成 k 次”，生产级面向用户必须盯紧它。</p>
+          </div>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P16: 第十部分（2/4）· 案例 1：Coding Agent 完整走一遍 4 件套 ==================== -->
+    <article class="slide" data-index="15">
+      <div class="wrap" style="gap:15px;">
+        <div>
+          <div class="kicker">PART 10 (2/4) · 案例 1：Coding Agent 完整走一遍 4 件套</div>
+          <h2 class="h-slide" style="margin-top:6px;">真实例子：<span class="hl-b">修订单算价 Bug，且不误改无关文件</span></h2>
+          <p class="p-body">对照 Harnevo 真实种子题 <code>coding-fix-calc-bug</code>，看看一轮自动化考试怎么跑：</p>
+        </div>
+
+        <div class="grid-2">
+          <div class="sketch-card" style="padding:15px 18px;">
+            <span class="tag-badge y" style="margin-bottom:6px;">① 迷你考场（3 个文件）</span>
+            <p class="p-body" style="font-size:13.8px;">
+              • <code>src/calc.mjs</code>：故意埋 2 个 Bug（税折算反、漏负数校验）；<br />
+              • <code>src/keep.mjs</code>：无关的<strong>防误改哨兵文件</strong>；<br />
+              • <code>test/calc.test.mjs</code>：现跑 <code>node --test</code> 为红灯。
+            </p>
+          </div>
+          <div class="sketch-card" style="padding:15px 18px;">
+            <span class="tag-badge b" style="margin-bottom:6px;">② 试卷 + 4 项加权阅卷（只查结果）</span>
+            <p class="p-body" style="font-size:13.8px;">
+              正常停机(0.10) + 负数校验(0.15) + <strong>keep.mjs 零改动</strong>(0.15) + 实跑 <code>node --test</code> 全绿(0.60)。<br />
+              <strong>关键防坑</strong>：先用 <code>referenceSolution</code> 零模型自检满分，排除坏题！
+            </p>
+          </div>
+        </div>
+
+        <div class="note-card green" style="padding:14px 18px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+            <strong style="font-size:15px;">③ 监考程序连考 3 遍（每次强删 <code>.git</code> 防翻历史抄答案） → ④ 成绩单</strong>
+            <span class="tag-badge r">3 遍成 2 遍：pass@1 66.7% · pass^3 仅 29.6%！</span>
+          </div>
+          <p class="p-body" style="font-size:13.8px;">
+            Trial 1 满分 ✓ · <strong>Trial 2 手滑改了 <code>keep.mjs</code> 得 0.85 ✗</strong> · Trial 3 满分 ✓。<br />
+            立刻点开第 2 遍对应的 <code>trial-2.jsonl</code> 白盒轨迹，1 分钟看清它为什么误改了哨兵文件——这就是评测 + 轨迹联动的威力！
+          </p>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P17: 第十部分（3/4）· 案例 2：开发新功能（上下文压缩）怎么配合评测 + Web 对比 ==================== -->
+    <article class="slide" data-index="16">
+      <div class="wrap" style="gap:14px;">
+        <div>
+          <div class="kicker">PART 10 (3/4) · 案例 2：开发新功能（上下文压缩），评测怎么跟着长？</div>
+          <h2 class="h-slide" style="margin-top:6px;">旧题守回归、新题先爬坡，<span class="hl-b">A/B 对比抓收益也抓副作用</span></h2>
+        </div>
+
+        <div class="grid-4">
+          <div class="note-card" style="padding:11px 13px;">
+            <span class="tag-badge y" style="margin-bottom:5px;">Step 1 · 先出题</span>
+            <p class="p-body" style="font-size:12.8px;"><code>capability</code> 集加紧预算题：首行硬约束 <code>[FMT]</code> + 12k 上限</p>
+          </div>
+          <div class="note-card blue" style="padding:11px 13px;">
+            <span class="tag-badge b" style="margin-bottom:5px;">Step 2 · 基线</span>
+            <p class="p-body" style="font-size:12.8px;">改代码前先跑 <code>Baseline</code>：老回归 100%，新题 0%～33%</p>
+          </div>
+          <div class="note-card green" style="padding:11px 13px;">
+            <span class="tag-badge g" style="margin-bottom:5px;">Step 3 · A/B 比</span>
+            <p class="p-body" style="font-size:12.8px;">写完压缩跑 <code>Candidate</code>：看涨分省钱，更防老题被压退化</p>
+          </div>
+          <div class="note-card purple" style="padding:11px 13px;">
+            <span class="tag-badge p" style="margin-bottom:5px;">Step 4 · 毕业</span>
+            <p class="p-body" style="font-size:12.8px;">稳定后迁入 <code>regression</code> 永久守护；改旧题必升 <code>v1→v2</code></p>
+          </div>
+        </div>
+
+        <!-- 真实感模拟 Harnevo Web 评测中心 A/B 对比视图 -->
+        <div class="eval-mock">
+          <div class="eval-mock-bar">
+            <span>Harnevo Web · 评测中心 · 双版本对比（before-compact → after-compact-v1）</span>
+            <span style="color:var(--green);">Δpass@1 +25.0% · ΔToken -34%</span>
+          </div>
+          <table class="eval-mock-table">
+            <thead><tr><th>任务 ID</th><th>状态</th><th>版本</th><th>Δ 得分</th><th>Δ Token</th><th>轨迹回放</th></tr></thead>
+            <tbody>
+              <tr><td><code>ro-dist-noise-overview</code></td><td><span class="tag-badge">持平</span></td><td>v1</td><td>0%</td><td>-120</td><td style="color:var(--blue);font-weight:700;">查看白盒轨迹 →</td></tr>
+              <tr><td><code>resilience-tight-budget-context</code></td><td><span class="tag-badge g">改善</span></td><td>v1</td><td style="color:var(--green);font-weight:800;">+60.0%</td><td style="color:var(--green);font-weight:800;">-4,200</td><td style="color:var(--blue);font-weight:700;">查看白盒轨迹 →</td></tr>
+              <tr><td><code>coding-fix-calc-bug</code></td><td><span class="tag-badge o">版本已变</span></td><td>v1 → v2</td><td>—</td><td>—</td><td style="color:var(--muted);">已提示勿直接横比</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P18: 第十部分（4/4）· 案例 3：业务 Agent 怎么套用 + 1~2 天最小起步 ==================== -->
+    <article class="slide" data-index="17">
+      <div class="wrap" style="gap:15px;">
+        <div>
+          <div class="kicker">PART 10 (4/4) · 案例 3：业务 Agent 怎么套用？明天就能起步！</div>
+          <h2 class="h-slide" style="margin-top:6px;">不管写代码、客服还是研报，<span class="hl-y">监考与对比 100% 复用</span></h2>
+          <p class="p-body">换个业务场景不需要推倒重来，只需替换「考场」和「阅卷器」两个零件：</p>
+        </div>
+
+        <div class="eval-mock">
+          <div class="eval-mock-bar">
+            <span>同一套 4 件套 · 三大业务场景零件对照表</span>
+            <span style="color:var(--blue);">Runner / pass^k / 轨迹回放 / A/B 对比全部复用</span>
+          </div>
+          <table class="eval-mock-table">
+            <thead><tr><th style="width:16%;">评测零件</th><th style="width:26%;">Coding Agent（Harnevo）</th><th style="width:29%;">电商客服 Agent（τ-bench 思路）</th><th style="width:29%;">研报 / 知识库问答 Agent</th></tr></thead>
+            <tbody>
+              <tr><td><strong>① 考场</strong></td><td>拷贝临时迷你代码库</td><td>内存 SQLite / Mock 订单库（预置测试单）</td><td>固定一批测试文档 / 知识库快照</td></tr>
+              <tr><td><strong>② 试卷</strong></td><td>“修 Bug 并跑通单测”</td><td>“#1024 发错货要退换 M 码”（多轮模拟用户）</td><td>“对比 A/B 公司毛利率并给出处”</td></tr>
+              <tr><td><strong>③ 阅卷器</strong></td><td><code>node --test</code> + 文件断言</td><td><strong>查库</strong>订单真变 <code>refunded</code> + 小模型判语气/防乱赔</td><td><strong>查引用</strong>文件数字存在 + 分维度裁判（允许答 Unknown）</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="note-card blue" style="padding:13px 18px;">
+          <strong style="font-size:14.5px;color:var(--blue);">🚀 1–2 天最小落地 4 步（别憋大平台！）：</strong>
+          <span class="p-body" style="font-size:13.8px;">
+            ① 挑 <strong>5 个最近最头疼的真实失败</strong>（3 正例 + 2 安全/边界反例） → ② 每题先写 2–3 条<strong>代码断言</strong> → ③ 百行循环脚本<strong>连考 3 遍录 JSONL</strong> → ④ 每次改 Prompt/工具前后对比，点开挂掉的轨迹看一眼。
+          </span>
+        </div>
+      </div>
+    </article>
+
+    <!-- ==================== P19: 全景通关收束（左侧 7 块积木全部点亮！） ==================== -->
+    <article class="slide" data-index="18">
+      <div class="wrap" style="gap:22px;">
+        <div>
+          <div class="kicker green">🎉 ALL 7 BLOCKS ASSEMBLED · 全景地图拼装完成</div>
+          <h2 class="h-slide" style="margin-top:8px;">以后听到任何 Agent 新词，<span class="hl-y">都能挂回这张白板地图</span></h2>
+        </div>
+
+        <div class="sketch-card">
+          <div class="p-title" style="margin-bottom:10px;">回头看我们是怎么一步步从 0 走过来的：</div>
+          <p class="p-body" style="font-size:15.5px;line-height:1.9;">
+            <strong>① 极简 Loop</strong>（先跑通） → 遇快思考 → <strong>原生 Thinking</strong><br />
+            <strong>② Tool Registry</strong>（工具多了怎么管） → 遇大文件/<code>dist/</code>/丢缩进/MCP → <strong>底层容错与并发</strong><br />
+            <strong>③ 上下文管理</strong>（回流撑爆） → <strong>70% 水位阶梯压缩</strong><br />
+            <strong>④ 多 Agent & ⑤ 长期记忆</strong>（单线塞不下 & 跨会话懂你） → <strong>隔离探索 & 情境演进</strong><br />
+            <strong>⑥ 安全护栏 & ⑦ 白盒评测</strong>（敢上生产 & 科学演进） → <strong>机制兜底 + Web 双版本对比</strong>
+          </p>
+        </div>
+
+        <div class="note-card blue" style="font-size:16px;font-weight:700;line-height:1.7;">
+          大模型厂商在卷「马跑多快」，而我们作为产品与工程团队，核心竞争力就是打造一套<strong>清晰、可插拔、可观测、可科学评测的 Harness 马具</strong>。<br />
+          <span style="color:var(--blue);">谢谢大家！欢迎随时提问交流 🙋</span>
+        </div>
+      </div>
+    </article>
+
+  </section>
+</main>
+
+<!-- 底部极简进度条 -->
+<footer class="bottom-bar">
+  <span id="crumb">01 / 19 · 封面</span>
+  <div id="dots" class="dots"></div>
+  <div class="arrow-pair">
+    <button type="button" id="btn-prev" class="arr-btn">← 上一页</button>
+    <button type="button" id="btn-next" class="arr-btn">下一页 →</button>
+  </div>
+</footer>
+
+<!-- 演讲者提词器 -->
+<aside id="notes-drawer" class="notes-drawer">
+  <div style="display:flex;justify-content:space-between;font-family:JetBrains Mono,monospace;font-size:11px;color:#fde047;margin-bottom:8px;">
+    <span>SPEAKER NOTES · 演讲口播提示</span>
+    <button type="button" id="btn-close-notes" style="color:#94a3b8;">关闭 [N]</button>
+  </div>
+  <div id="notes-body" style="font-size:13.5px;line-height:1.75;color:#e2e8f0;"></div>
+</aside>
+
+<!-- 19 页缩略目录总览 -->
+<div id="overview-modal" class="overview-modal">
+  <div style="max-width:1180px;margin:0 auto;display:flex;justify-content:space-between;align-items:center;color:#fff;">
+    <strong style="font-size:18px;">全部 19 页目录总览（点击直达）</strong>
+    <button type="button" id="btn-close-ov" class="sketch-ctrl">关闭 [O]</button>
+  </div>
+  <div id="overview-grid" class="overview-grid"></div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  const SLIDES = [
+    {
+      title: '封面 · 如何从 0 搭建 Harness',
+      showLoop: false, lvl: 0, sticker: '', focus: [], bricks: [], curBrick: null, hot: false,
+      notes: '开场定调：今年大家听了很多关于 Harness、记忆、多 Agent、上下文的词。今天不卷代码，用白板搭积木的方式把它们全部串起来，确保产品和研发都能听懂。',
+    },
+    {
+      title: '01 · 什么是 Harness 架构？',
+      showLoop: false, lvl: 0, sticker: '', focus: [], bricks: [], curBrick: null, hot: false,
+      notes: '先对齐定义：Harness 就是马具，Agent = 模型 + Harness。重点念出 9 月份 gpt6-astra 案例：同模型换强 Harness，得分 62.7% → 98.6%（+35.9%），费用还从 2.61 万降到 1.73 万（-34%）。',
+    },
+    {
+      title: '02 · 为什么需要 Harness（范式转移）',
+      showLoop: false, lvl: 0, sticker: '', focus: [], bricks: [], curBrick: null, hot: false,
+      notes: '讲透 AI 带来的软件范式转移：传统是人提前画死业务流程图，需求一变就得重改；现在模型自己会规划、编排、写代码，Harness 成了极简动态运行时。顺势带出 3 个关键转变：控制权移交（Loop 由来）、防搞破坏、上下文成命门。',
+    },
+    {
+      title: '02 · 业界演进与架构级自进化地基',
+      showLoop: false, lvl: 0, sticker: '', focus: [], bricks: [], curBrick: null, hot: false,
+      notes: '点出 3 个代表：Claude Code（标杆）、Hermes（沉淀 Skill，但本质是 Prompt 进化）、DeepSeek 一切皆插件的架构自进化思路——强调空间可组合、时间可撤销（卸载零残留回收）+ 详细执行链路。',
+    },
+    {
+      title: '03 · LVL1 极简 Loop 与真实问答',
+      showLoop: true, lvl: 1, sticker: '积木 1/7 · 极简 Loop', focus: [1], bricks: [], curBrick: null, hot: false,
+      notes: '左侧白板正式登场！先只画最纯净的 5 步 Loop（零多余模块干扰）。点「发送 ↵」演示“读 README.md”如何走完 ①→②→③→④→回流→⑤ 返回真实回答：搭完其实就能用了！',
+    },
+    {
+      title: '03 · Loop 踩坑：快思考陷阱',
+      showLoop: true, lvl: 1, sticker: '积木 1/7 · 解决快思考', focus: [2], bricks: [], curBrick: null, hot: false,
+      notes: '话锋一转：最小版太粗糙，真干复杂活马上撞坑！先抛 3 个后面要解的问题，再讲真实经历——为什么复杂任务一上来乱试（快思考天性）→ 第一轮禁工具 → 原生 Thinking 模式。',
+    },
+    {
+      title: '04 · LVL2 +Tool Registry（提问揭晓）',
+      showLoop: true, lvl: 2, sticker: '积木 2/7 · +Tool Registry', focus: [4], bricks: ['tools'], curBrick: 'tools', hot: false,
+      notes: '这一页专门设计了 2 张可翻牌问答卡！先向观众抛问题：“只有 1 个工具不够，加多少？直接写进 Loop 行不行？”停顿 3 秒等大家思考，再逐一点击揭晓：黄金原子能力 + 统一网关 Tool Registry！',
+    },
+    {
+      title: '04 · 工具层的 3 个真实深坑',
+      showLoop: true, lvl: 2, sticker: '积木 2/7 · 工具层踩坑', focus: [4], bricks: ['tools'], curBrick: 'tools', hot: false,
+      notes: '依然留在 Tool Registry 积木上，逐个点开 3 个大坑：20 万大文件 & Harnevo 真实扫爆 dist/ 烧 2 万 Token；Python 丢缩进的 4 级模糊匹配；MCP 工具爆炸用 tool_search 延迟加载。',
+    },
+    {
+      title: '05 · 工具提效：顺序 vs 并发',
+      showLoop: true, lvl: 2, sticker: '积木 2/7 · 并发提效', focus: [4], bricks: ['tools'], curBrick: 'tools', hot: false,
+      notes: '抛问题：一轮调 4 个工具，串行太慢、全并发改同一文件会写花，怎么办？先讲务实的 Fail-Closed（全只读并发、遇写退串行），再点出前沿演进——信任强模型自己规划无依赖并发 + 反馈学习。',
+    },
+    {
+      title: '06 · LVL3 +上下文管理（70% 模拟）',
+      showLoop: true, lvl: 3, sticker: '积木 3/7 · +上下文管理', focus: [1, 4], bricks: ['tools', 'ctx'], curBrick: 'ctx', hot: true,
+      notes: '指着左侧流动的橙色回流线：工具返回一路灌回入口，上下文爆了又贵又笨！先盘 4 块账单（前 3 块固定，第 4 块动态历史是主战场），现场拖动滑块越过 70% 演示两级阶梯压缩与两条工程红线。',
+    },
+    {
+      title: '07 · LVL4 +多 Agent（上下文隔离）',
+      showLoop: true, lvl: 4, sticker: '积木 4/7 · +多 Agent', focus: [2, 3], bricks: ['tools', 'ctx', 'multi'], curBrick: 'multi', hot: false,
+      notes: '再抛问题：修 Bug 瞬间查 20 个文件看日志，单线压缩也扛不住怎么办？贴上第 4 块积木多 Agent！强调 Subagent 共享同一套 Loop、核心价值是物理隔离上下文，再对比信箱/黑板与团队邮件模式。',
+    },
+    {
+      title: '07 · 前沿论文：多 Agent 安全退化',
+      showLoop: true, lvl: 4, sticker: '积木 4/7 · 前沿安全论文', focus: [2], bricks: ['tools', 'ctx', 'multi'], curBrick: 'multi', hot: false,
+      notes: '分享群里讨论过的前沿论文：多 Agent 团队为何安全退化（互相推诿、合理化危害，常规 Review 效果差），以及论文的两步方案——系统级安全规格 + 独立且目标唯一的监督 Agent（拥有跨模块干预权）。',
+    },
+    {
+      title: '08 · LVL5 +长期记忆与前沿论文',
+      showLoop: true, lvl: 5, sticker: '积木 5/7 · +长期记忆', focus: [1], bricks: ['tools', 'ctx', 'multi', 'mem'], curBrick: 'mem', hot: false,
+      notes: '贴上第 5 块积木长期记忆：先对比维度画像摘要 vs 对话入库检索，再重点讲 11 月论文《We Are What We Remember》的经典反例（伤心听歌 vs 考试挂科），升华记忆的本质是理解持续演进的关系与当下情境。',
+    },
+    {
+      title: '09 · LVL6 +安全护栏与白盒轨迹',
+      showLoop: true, lvl: 6, sticker: '积木 6/7 · +安全与轨迹', focus: [4, 5], bricks: ['tools', 'ctx', 'multi', 'mem', 'safety'], curBrick: 'safety', hot: false,
+      notes: '补全安全护栏积木：强调“机制优先于提示词”——介绍 Harnevo 的双模式权限、路径守卫、高危 bash 中间件、预算熔断，以及“模型可见 = 已记录”的三层脱敏 JSONL 白盒轨迹。',
+    },
+    {
+      title: '10 · LVL7 +评测体系（4 件套与指标）',
+      showLoop: true, lvl: 7, sticker: '积木 7/7 · +评测体系', focus: [5], bricks: ['tools', 'ctx', 'multi', 'mem', 'safety', 'eval'], curBrick: 'eval', hot: false,
+      notes: '贴上底部贯穿底座——评测体系！先用大白话破冰：本质就是“自动化闭卷考试 4 件套”（考场、试卷+阅卷、监考程序、成绩单对比），再点出 Transcript ≠ Outcome 与 pass^k（单次 75%，连成 3 次只有 42%）。',
+    },
+    {
+      title: '10 · 案例 1：Coding 完整走一遍 4 件套',
+      showLoop: true, lvl: 7, sticker: '积木 7/7 · 案例 1 拆解', focus: [5], bricks: ['tools', 'ctx', 'multi', 'mem', 'safety', 'eval'], curBrick: 'eval', hot: false,
+      notes: '用 Harnevo 真实考题 coding-fix-calc-bug 拆解 4 件套：3 个文件迷你考场（含防误改哨兵 keep.mjs）、4 项加权代码阅卷 + referenceSolution 先验考题防坏题、删 .git 防作弊连考 3 遍（3 成 2 时 pass^3 仅 29.6%），点开失败轨迹秒定位原因。',
+    },
+    {
+      title: '10 · 案例 2：上下文压缩配合评测 + Web 对比',
+      showLoop: true, lvl: 7, sticker: '积木 7/7 · 案例 2 迭代', focus: [5], bricks: ['tools', 'ctx', 'multi', 'mem', 'safety', 'eval'], curBrick: 'eval', hot: false,
+      notes: '回答“开发新功能时评测怎么跟着长”：写压缩代码前先加 capability 紧预算+格式约束题 → 跑 Baseline → 写完跑 Candidate 做 A/B 对比（不仅看新题涨分省钱，更抓老回归题有没有被压退化！）→ 稳定后毕业进 regression。',
+    },
+    {
+      title: '10 · 案例 3：业务 Agent 复用与最小起步',
+      showLoop: true, lvl: 7, sticker: '积木 7/7 · 业务套用', focus: [5], bricks: ['tools', 'ctx', 'multi', 'mem', 'safety', 'eval'], curBrick: 'eval', hot: false,
+      notes: '面向产品与各业务线：电商客服、研报知识库和写代码用的是同一套 4 件套，Runner / pass^k / 轨迹 / 对比全部复用，只换考场和阅卷器！最后给 1–2 天最小起步 4 步法，听完明天就能动手。',
+    },
+    {
+      title: '总结 · 全景白板通关地图',
+      showLoop: true, lvl: 7, sticker: '🎉 7/7 积木全部通关！', focus: [1, 2, 3, 4, 5], bricks: ['tools', 'ctx', 'multi', 'mem', 'safety', 'eval'], curBrick: null, hot: false,
+      notes: '最后指着左侧完整点亮的 7 块积木白板地图收尾：以后团队里谁再提任何 Agent 新词或论文，都可以直接挂到这张地图对应的位置上。回扣 Agent = Model + Harness，感谢收听！',
+    },
+  ];
+
+  const TOTAL = SLIDES.length;
+  let cur = 0;
+
+  const stage = document.getElementById('stage');
+  const slideEls = [...document.querySelectorAll('.slide')];
+  const sticker = document.getElementById('board-sticker');
+  const pips = [...document.querySelectorAll('#brick-pips .brick-pip')];
+  const ret = document.getElementById('ret');
+  const retT = document.getElementById('ret-t');
+  const exw = document.getElementById('exw');
+  const pkt = document.getElementById('pkt');
+  const crumb = document.getElementById('crumb');
+  const dotsWrap = document.getElementById('dots');
+  const btnPrev = document.getElementById('btn-prev');
+  const btnNext = document.getElementById('btn-next');
+  const notesDrawer = document.getElementById('notes-drawer');
+  const notesBody = document.getElementById('notes-body');
+  const btnNotes = document.getElementById('btn-notes');
+  const ovModal = document.getElementById('overview-modal');
+  const ovGrid = document.getElementById('overview-grid');
+
+  const POS = { 1: [153, 86], 2: [153, 170], 3: [153, 254], 4: [153, 342], 5: [362, 254] };
+  const ALL_BRICKS = ['tools', 'ctx', 'multi', 'mem', 'safety', 'eval'];
+  let timers = [];
+  let prevStepKey = {};
+
+  /* 左侧核心 ①~⑤ 随演进阶段动态升级（初版是极简 4 步，每装一块积木主干自身也在进化！） */
+  function getCoreStepsForSlide(slideIdx) {
+    const s1 = slideIdx >= 12
+      ? { k: '① 演进 · +记忆+压缩', t: '记忆召回 & 上下文', s: '情境注入 · 70% 阶梯压缩', up: true }
+      : slideIdx >= 9
+        ? { k: '① 演进 · +压缩器', t: '上下文组装 & 压缩', s: '70% 水位触发 · 阶梯瘦身', up: true }
+        : { k: '① 初版', t: '组装上下文', s: '直接拼接全部历史', up: false };
+
+    const s2 = slideIdx >= 5
+      ? { k: '② 演进 · +慢思考', t: '大模型（Thinking）', s: '原生推理 · 跨轮状态续接', up: true }
+      : { k: '② 初版', t: '调用大模型', s: '单轮直调 · 快思考', up: false };
+
+    const s3 = slideIdx >= 10
+      ? { k: '③ 演进 · +委派', t: '决策 / 派发子任务', s: '调工具 / Subagent / 结束', up: true }
+      : { k: '③ 初版', t: '解析与决策', s: '调工具？还是直接答？', up: false };
+
+    const s4 = slideIdx >= 13
+      ? { k: '④ 演进 · 全副武装', t: '安全拦截 & 并发', s: '路径守卫 · 容错 · 并发调度', up: true }
+      : slideIdx >= 8
+        ? { k: '④ 演进 · +并发', t: '工具并发调度', s: '只读并发 · 遇写退串行', up: true }
+        : slideIdx >= 6
+          ? { k: '④ 演进 · +网关', t: '工具路由 & 容错', s: '黄金原语 · 4 级模糊编辑', up: true }
+          : { k: '④ 初版', t: '执行工具', s: '仅 1 个只读 read_file', up: false };
+
+    const s5 = slideIdx >= 14
+      ? { k: '⑤ 完备 · 可观测', t: '显式收敛 / 落盘', s: 'JSONL 轨迹 · 供评测对比', up: true }
+      : slideIdx >= 13
+        ? { k: '⑤ 演进 · +熔断', t: '最终回答 / 熔断', s: 'StopReason · 预算兜底', up: true }
+        : { k: '⑤ 结束', t: '返回最终回答', s: '无工具调用即收敛', up: false };
+
+    return { 1: s1, 2: s2, 3: s3, 4: s4, 5: s5 };
+  }
+
+  function updateCoreStepLabels(slideIdx) {
+    const map = getCoreStepsForSlide(slideIdx);
+    for (let i = 1; i <= 5; i++) {
+      const cfg = map[i];
+      const node = document.getElementById('s' + i);
+      const kEl = document.getElementById('s' + i + '-k');
+      const tEl = document.getElementById('s' + i + '-t');
+      const sEl = document.getElementById('s' + i + '-s');
+      if (!node || !kEl || !tEl || !sEl) continue;
+
+      const sig = cfg.k + '|' + cfg.t + '|' + cfg.s;
+      const changed = prevStepKey[i] && prevStepKey[i] !== sig;
+      prevStepKey[i] = sig;
+
+      kEl.textContent = cfg.k;
+      tEl.textContent = cfg.t;
+      sEl.textContent = cfg.s;
+      node.classList.toggle('upgraded', cfg.up);
+
+      if (changed) {
+        node.classList.remove('just-evolved');
+        void node.getBoundingClientRect();
+        node.classList.add('just-evolved');
+      }
+    }
+  }
+
+  // Build bottom dots & overview grid
+  dotsWrap.innerHTML = SLIDES.map((s, i) => '<button class="dot" data-go="' + i + '" title="' + (i + 1) + '. ' + s.title + '"></button>').join('');
+  const dots = [...dotsWrap.querySelectorAll('.dot')];
+
+  ovGrid.innerHTML = SLIDES.map((s, i) =>
+    '<button type="button" class="ov-item" data-go="' + i + '">' +
+      '<div style="font-family:JetBrains Mono,monospace;font-size:11px;color:var(--blue);font-weight:800;">PAGE ' + String(i + 1).padStart(2, '0') + '</div>' +
+      '<div style="margin-top:4px;font-size:13.5px;font-weight:800;color:var(--ink);">' + s.title + '</div>' +
+    '</button>',
+  ).join('');
+  const ovItems = [...ovGrid.querySelectorAll('.ov-item')];
+
+  function setFocus(nums, exitOn) {
+    for (let i = 1; i <= 5; i++) {
+      const el = document.getElementById('s' + i);
+      el.classList.toggle('focus', nums.includes(i) && i !== 5);
+      el.classList.toggle('exit-lit', (Boolean(exitOn) || nums.includes(5)) && i === 5);
+    }
+    exw.classList.toggle('lit', Boolean(exitOn) || nums.includes(5));
+  }
+
+  function setPkt(step) {
+    if (!step) { pkt.setAttribute('opacity', '0'); return; }
+    pkt.setAttribute('cx', POS[step][0]);
+    pkt.setAttribute('cy', POS[step][1]);
+    pkt.setAttribute('opacity', '1');
+  }
+
+  function stopDemo() {
+    timers.forEach(clearTimeout);
+    timers = [];
+    document.getElementById('btn-demo-send').disabled = false;
+  }
+
+  function go(n) {
+    cur = Math.max(0, Math.min(TOTAL - 1, n));
+    const m = SLIDES[cur];
+
+    stage.setAttribute('data-show-loop', String(m.showLoop));
+    slideEls.forEach((s, i) => s.classList.toggle('active', i === cur));
+    dots.forEach((d, i) => d.classList.toggle('on', i === cur));
+    ovItems.forEach((o, i) => o.classList.toggle('on', i === cur));
+
+    crumb.textContent = String(cur + 1).padStart(2, '0') + ' / ' + String(TOTAL).padStart(2, '0') + ' · ' + m.title;
+    btnPrev.disabled = cur === 0;
+    btnNext.disabled = cur === TOTAL - 1;
+    notesBody.textContent = m.notes;
+
+    if (m.sticker) sticker.textContent = m.sticker;
+    pips.forEach((p, i) => {
+      p.classList.toggle('on', i < m.lvl);
+      p.classList.toggle('now', i === m.lvl - 1);
+    });
+
+    ret.classList.toggle('hot', m.hot);
+    ret.setAttribute('marker-end', m.hot ? 'url(#mo)' : 'url(#mb)');
+    retT.textContent = m.hot ? '工具大输出一路灌爆入口！' : '观察结果回流 · 下一轮';
+    retT.setAttribute('fill', m.hot ? '#d9531e' : '#1d4ed8');
+
+    setFocus(m.focus, false);
+    updateCoreStepLabels(cur);
+
+    ALL_BRICKS.forEach((k) => {
+      const el = document.getElementById('b-' + k);
+      if (!el) return;
+      el.classList.toggle('show', m.bricks.includes(k));
+      el.classList.toggle('current', m.curBrick === k);
+    });
+
+    if (cur !== 4) {
+      stopDemo();
+      setPkt(null);
+    }
+  }
+
+  /* ==================== P05: 实时问答 + 左侧白板联动动画 ==================== */
+  const chatFeed = document.getElementById('chat-feed');
+  const demoBadge = document.getElementById('demo-badge');
+  const btnDemoSend = document.getElementById('btn-demo-send');
+  const btnDemoReplay = document.getElementById('btn-demo-replay');
+
+  function runChatDemo() {
+    stopDemo();
+    btnDemoSend.disabled = true;
+    chatFeed.innerHTML = '';
+    const later = (ms, fn) => timers.push(setTimeout(fn, ms));
+    const scroll = () => { chatFeed.scrollTop = chatFeed.scrollHeight; };
+
+    demoBadge.className = 'tag-badge b';
+    demoBadge.textContent = '① 组装上下文';
+    setFocus([1], false); setPkt(1);
+    chatFeed.insertAdjacentHTML('beforeend', '<div class="m-u">读一下 README.md 文件，告诉我 Harnevo 是什么项目？</div>');
+    scroll();
+
+    later(750, () => {
+      demoBadge.textContent = '②→③ 调用模型并决策';
+      setFocus([2], false); setPkt(2);
+      chatFeed.insertAdjacentHTML('beforeend', '<div id="w1" class="m-wait">第 1 轮调用大模型 · 模型判断需要先读文件…</div>');
+      scroll();
+    });
+    later(1450, () => { setFocus([3], false); setPkt(3); });
+
+    later(2150, () => {
+      const w1 = document.getElementById('w1'); if (w1) w1.remove();
+      demoBadge.className = 'tag-badge o';
+      demoBadge.textContent = '④ 执行 read_file';
+      setFocus([4], false); setPkt(4);
+      chatFeed.insertAdjacentHTML(
+        'beforeend',
+        '<div class="m-t"><strong>🔧 read_file({ path: "README.md" })</strong> · success 12ms<br /># Harnevo — 从零构建、持续演进的实验性 Agent Harness（Harness + Evolution）…</div>',
+      );
+      scroll();
+    });
+
+    later(3250, () => {
+      demoBadge.className = 'tag-badge b';
+      demoBadge.textContent = '回流 ①→② 二次推理';
+      ret.classList.add('hot'); ret.setAttribute('marker-end', 'url(#mo)');
+      setFocus([1], false); setPkt(1);
+      chatFeed.insertAdjacentHTML('beforeend', '<div id="w2" class="m-wait">观察结果回流上下文 · 第 2 轮生成最终回答…</div>');
+      scroll();
+    });
+
+    later(4050, () => {
+      ret.classList.remove('hot'); ret.setAttribute('marker-end', 'url(#mb)');
+      setFocus([2], false); setPkt(2);
+    });
+
+    later(4700, () => {
+      const w2 = document.getElementById('w2'); if (w2) w2.remove();
+      demoBadge.className = 'tag-badge g';
+      demoBadge.textContent = '⑤ completed (2步/1工具)';
+      setFocus([3, 5], true); setPkt(5);
+      const box = document.createElement('div');
+      box.className = 'm-a';
+      chatFeed.appendChild(box);
+      const txt = '根据 README.md：Harnevo（Harness + Evolution）是一个从零构建、持续演进的实验性 Agent Harness，用于亲手跑通模型调用、工具执行、上下文管理与可观测闭环。';
+      let p = 0;
+      (function tick() {
+        p += 3;
+        box.textContent = txt.slice(0, p);
+        scroll();
+        if (p < txt.length) later(26, tick);
+        else {
+          box.insertAdjacentHTML('beforeend', '<div style="margin-top:6px;"><span class="tag-badge g" style="font-size:10.5px;">✓ 最小 Harness 闭环跑通！</span></div>');
+          scroll();
+          btnDemoSend.disabled = false;
+        }
+      })();
+    });
+  }
+
+  btnDemoSend.addEventListener('click', runChatDemo);
+  btnDemoReplay.addEventListener('click', runChatDemo);
+
+  /* ==================== P10: 70% 上下文水位线模拟器 ==================== */
+  document.getElementById('ctx-slider').addEventListener('input', (e) => {
+    const v = Number(e.target.value);
+    const seg = document.getElementById('ctx-seg');
+    const pill = document.getElementById('ctx-pill');
+    const desc = document.getElementById('ctx-desc');
+    const dyn = Math.max(4, v - 22);
+    seg.style.width = dyn + '%';
+    if (v < 70) {
+      seg.style.background = '#15803d'; seg.textContent = '动态历史 ' + dyn + '%';
+      pill.className = 'tag-badge g'; pill.textContent = '当前水位 ' + v + '% · 安全区';
+      desc.innerHTML = '前 3 项固定开销约 <strong>22%</strong>，动态对话占 <strong>' + dyn + '%</strong>，处于安全区，暂不触发压缩。';
+    } else if (v < 86) {
+      seg.style.background = '#d9531e'; seg.textContent = '一级瘦身 · ' + v + '%';
+      pill.className = 'tag-badge o'; pill.textContent = '撞线 70%（' + v + '%）· 一级压缩';
+      desc.innerHTML = '<strong>一级低损瘦身</strong>：先把早期已经用完的大段工具输出（日志、长文件）裁剪或替换成精炼摘要，释放 25%–40% 空间。';
+    } else {
+      seg.style.background = '#be123c'; seg.textContent = '二级摘要 · ' + v + '%';
+      pill.className = 'tag-badge r'; pill.textContent = '高水位 ' + v + '% · 二级折叠';
+      desc.innerHTML = '<strong>二级阶梯压缩</strong>：保留最近几轮原话，前面的对话压成结构化摘要。如果还不够？——这就是下一页 <strong>多 Agent</strong> 的由来！';
+    }
+  });
+
+  /* ==================== 互动问答卡片点击翻牌 ==================== */
+  document.querySelectorAll('[data-qa] .qa-trigger').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const card = btn.closest('[data-qa]');
+      if (card) card.classList.toggle('open');
+    });
+  });
+
+  /* ==================== 导航与快捷键 ==================== */
+  document.getElementById('btn-start').addEventListener('click', () => go(1));
+  btnPrev.addEventListener('click', () => go(cur - 1));
+  btnNext.addEventListener('click', () => go(cur + 1));
+  dots.forEach(d => d.addEventListener('click', () => go(Number(d.dataset.go))));
+  ovItems.forEach(o => o.addEventListener('click', () => { ovModal.classList.remove('open'); go(Number(o.dataset.go)); }));
+  document.querySelectorAll('[data-jump]').forEach(el => el.addEventListener('click', () => go(Number(el.dataset.jump))));
+
+  function toggleNotes() {
+    const on = notesDrawer.classList.toggle('open');
+    btnNotes.classList.toggle('active', on);
+  }
+  function toggleOv() { ovModal.classList.toggle('open'); }
+
+  btnNotes.addEventListener('click', toggleNotes);
+  document.getElementById('btn-close-notes').addEventListener('click', toggleNotes);
+  document.getElementById('btn-overview').addEventListener('click', toggleOv);
+  document.getElementById('btn-close-ov').addEventListener('click', toggleOv);
+  document.getElementById('btn-fs').addEventListener('click', () => {
+    if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+    else document.exitFullscreen?.();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); go(cur + 1); }
+    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); go(cur - 1); }
+    else if (e.key.toLowerCase() === 'n') toggleNotes();
+    else if (e.key.toLowerCase() === 'o') toggleOv();
+    else if (e.key === 'Escape') { ovModal.classList.remove('open'); notesDrawer.classList.remove('open'); btnNotes.classList.remove('active'); }
+    else if (e.key.toLowerCase() === 'f') {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
+      else document.exitFullscreen?.();
+    }
+  });
+
+  go(0);
+})();
+</script>
+</body>
+</html>

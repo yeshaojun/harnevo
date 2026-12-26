@@ -102,12 +102,15 @@ export interface ModelResponse {
   readonly rawResponse?: Readonly<Record<string, unknown>>
 }
 
+/** 模型流式增量片段（仅透传面向用户的正文文本，绝不将隐藏思维链原文当作正文流式暴露）。 */
+export type ModelStreamDelta = { readonly type: 'text'; readonly text: string }
+
 /** 编码完成但尚未发送的模型调用，确保记录实际载荷后才触发网络操作。 */
 export interface PreparedModelCall {
   /** 无鉴权信息的实际请求载荷；轨迹实现还须按保存策略脱敏。 */
   readonly snapshot: Readonly<Record<string, unknown>>
-  /** 执行一次请求，不内置自动重试；取消不能证明服务端已停止计费。 */
-  invoke(signal: AbortSignal): Promise<ModelResponse>
+  /** 执行一次请求，不内置自动重试；支持可选流式正文增量回调，取消不能证明服务端已停止计费。 */
+  invoke(signal: AbortSignal, onDelta?: (delta: ModelStreamDelta) => void): Promise<ModelResponse>
 }
 
 /** 模型端口；不依赖 SDK，不执行工具，不拥有主循环控制权。 */
@@ -134,11 +137,13 @@ export interface ContextPolicy {
   assemble(input: ContextInput, signal: AbortSignal): Promise<readonly Message[]>
 }
 
-/** 工具端口；负责参数/权限校验、读取范围与原始输出限制。 */
+/** 工具端口；负责参数/权限校验、读取范围、动态并发安全判定与原始输出限制。 */
 export interface ToolRuntime {
   /** 当前可用工具集，执行权限仍须在 execute 中核实。 */
   readonly definitions: readonly ToolDefinition[]
-  /** 执行单个调用；首版串行派发，取消与超时必须传递至执行端。 */
+  /** 可选动态并发安全判定（Fail-Closed）；省略时内核保守按纯串行调度。 */
+  isConcurrencySafe?(call: ToolCall): boolean
+  /** 执行单个调用；取消与超时必须传递至执行端。 */
   execute(call: ToolCall, signal: AbortSignal, maxOutputBytes: number): Promise<ToolResult>
 }
 
@@ -211,6 +216,14 @@ export interface LoopOptions {
   readonly budget: LoopBudget
   /** 来自交互入口的取消信号。 */
   readonly signal?: AbortSignal
+  /** 是否在步数最后一步或 Token 逼近预算预警线时进入无工具优雅收尾模式（默认 false，保留硬熔断基线）。 */
+  readonly gracefulWrapUp?: boolean
+  /** 开启优雅收尾时触发 Token 预警的比例阈值（0..1，默认 0.85）。 */
+  readonly wrapUpTokenRatio?: number
+  /** 连续只读工具批次的最大并发数（默认 6）；写/执行/需审批调用始终按串行屏障执行。 */
+  readonly maxToolConcurrency?: number
+  /** 可选正文流式增量回调（仅用于实时渲染，最终结果与轨迹仍以完整 ModelResponse 为准）。 */
+  readonly onTextDelta?: (text: string) => void
 }
 
 /** Loop 返回结果；completed 只表示交互结束，不表示外部任务验收通过。 */

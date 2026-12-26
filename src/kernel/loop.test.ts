@@ -458,4 +458,76 @@ describe('kernel/loop · minimal contracts', () => {
     expect(await pending).toMatchObject({ value: { stopReason: 'timeout', detail: 'model_timeout' } })
     expect(h.invoke).not.toHaveBeenCalled()
   })
+
+  it('triggers tool-free graceful wrap-up on final step or near token budget when enabled', async () => {
+    // 1. 最后一步（maxSteps=2, step=1）进入无工具优雅收尾
+    const hSteps = harness([toolRequest(), answer('基于已读取内容完成收尾总结。')])
+    const resSteps = await runLoop('读取并总结', hSteps.ports, {
+      ...options,
+      gracefulWrapUp: true,
+      budget: { ...options.budget, maxSteps: 2 },
+    })
+    expect(resSteps).toMatchObject({ stopReason: 'completed', output: '基于已读取内容完成收尾总结。' })
+    expect(hSteps.requests[0]?.tools).toHaveLength(1)
+    expect(hSteps.requests[1]?.tools).toEqual([])
+    expect(hSteps.requests[1]?.messages[0]?.role === 'system' ? hSteps.requests[1].messages[0].content : '').toContain('[运行收尾提醒]')
+
+    // 2. Token 累计达到 85% 预警线提前进入无工具优雅收尾
+    const hBudget = harness([
+      { ...toolRequest(), usage: { inputTokens: 80, outputTokens: 10 } },
+      { ...answer('预算逼近，已输出最终结论。'), usage: { inputTokens: 5, outputTokens: 4 } },
+    ])
+    const resBudget = await runLoop('紧预算探索', hBudget.ports, {
+      ...options,
+      gracefulWrapUp: true,
+      budget: { ...options.budget, maxSteps: 6, maxTotalTokens: 100 },
+    })
+    expect(resBudget).toMatchObject({ stopReason: 'completed', output: '预算逼近，已输出最终结论。' })
+    expect(hBudget.requests[1]?.tools).toEqual([])
+  })
+
+  it('partitions mixed read/write tool calls into concurrent read batches separated by serial write barriers and preserves original result order', async () => {
+    const timeline: string[] = []
+    let releaseRead1!: () => void
+    let read2Started = false
+    const read1Gate = new Promise<void>(r => { releaseRead1 = r })
+
+    const calls = [
+      { id: 'r1', name: 'read_file', arguments: { path: 'a.ts' } },
+      { id: 'r2', name: 'read_file', arguments: { path: 'b.ts' } },
+      { id: 'w1', name: 'write_file', arguments: { path: 'a.ts' } },
+      { id: 'r3', name: 'read_file', arguments: { path: 'a.ts' } },
+      { id: 'r4', name: 'read_file', arguments: { path: 'c.ts' } },
+    ]
+    const h = harness([toolRequest(calls), answer('全部完成')])
+    h.ports.tools.isConcurrencySafe = (c) => c.name === 'read_file'
+    h.execute.mockImplementation(async (c) => {
+      timeline.push(`start:${c.id}`)
+      if (c.id === 'r1') {
+        await read1Gate
+      } else if (c.id === 'r2') {
+        read2Started = true
+        // r2 已与 r1 真正并发启动，此时放行 r1 且 r2 先于 r1 完成
+        releaseRead1()
+      }
+      timeline.push(`end:${c.id}`)
+      return { callId: c.id, status: 'success', output: `ok:${c.id}` }
+    })
+
+    const res = await runLoop('读写混合批次', h.ports, options)
+    expect(res.stopReason).toBe('completed')
+    // 1. r1 与 r2 真正并发执行（r1 未结束前 r2 就已启动）
+    expect(read2Started).toBe(true)
+    expect(timeline.indexOf('start:r2')).toBeLessThan(timeline.indexOf('end:r1'))
+    // 2. 写屏障 w1 必须等 r1/r2 全部结束才开始，且 r3/r4 必须等 w1 结束后才开始
+    expect(timeline.indexOf('start:w1')).toBeGreaterThan(timeline.indexOf('end:r1'))
+    expect(timeline.indexOf('start:w1')).toBeGreaterThan(timeline.indexOf('end:r2'))
+    expect(timeline.indexOf('start:r3')).toBeGreaterThan(timeline.indexOf('end:w1'))
+    expect(timeline.indexOf('start:r4')).toBeGreaterThan(timeline.indexOf('end:w1'))
+    // 3. 回传给模型的 tool_result 严格保持原始 [r1, r2, w1, r3, r4] 顺序
+    const toolOrder = h.requests[1]?.messages
+      .filter((m): m is Extract<typeof m, { role: 'tool' }> => m.role === 'tool')
+      .map(m => m.result.callId)
+    expect(toolOrder).toEqual(['r1', 'r2', 'w1', 'r3', 'r4'])
+  })
 })
