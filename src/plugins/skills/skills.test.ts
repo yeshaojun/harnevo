@@ -202,7 +202,7 @@ describe('plugins/skills (K2) & hidden governance doc allowlist (K1)', () => {
       expect(listChanges.output).toContain('config.yml')
       expect(listChanges.output).toContain('intents/')
 
-      // 2. 允许写入 .changes/intents/ 下的治理文档
+      // 2. 允许写入 .changes/intents/ 下的治理文档与公开 .env.example 模板
       const writeIntent = await registry.execute(
         { id: 'w1', name: 'write_file', arguments: { path: '.changes/intents/new-intent.md', content: '# Intent\n' } },
         new AbortController().signal,
@@ -210,6 +210,20 @@ describe('plugins/skills (K2) & hidden governance doc allowlist (K1)', () => {
       )
       expect(writeIntent.status).toBe('success')
       expect(await readFile(join(root, '.changes', 'intents', 'new-intent.md'), 'utf8')).toBe('# Intent\n')
+
+      const writeEnvExample = await registry.execute(
+        { id: 'w2', name: 'write_file', arguments: { path: '.env.example', content: 'API_KEY=\n' } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(writeEnvExample.status).toBe('success')
+      const readEnvExample = await registry.execute(
+        { id: 'r-env-ex', name: 'read_file', arguments: { path: '.env.example' } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(readEnvExample.status).toBe('success')
+      expect(readEnvExample.output).toContain('API_KEY=')
 
       // 3. 默认全库 glob 不被 .changes 刷屏；显式 dir=".changes" 可检索
       const rootGlob = await registry.execute({ id: 'g1', name: 'glob', arguments: { pattern: '**/*' } }, new AbortController().signal, 4096)
@@ -221,8 +235,9 @@ describe('plugins/skills (K2) & hidden governance doc allowlist (K1)', () => {
       expect(changesGlob.status).toBe('success')
       expect(changesGlob.output).toContain('.changes/intents/new-intent.md')
 
-      // 4. 硬黑名单与密钥文件永远返回 path_denied
-      for (const forbidden of ['.env', '.env.local', '.npmrc', '.git/config', '.changes/secret.key']) {
+      // 4. 硬黑名单与密钥文件永远返回 path_denied（含 .env / .env.local / .env.production）
+      await writeFile(join(root, '.env.production'), 'API_KEY=prod\n')
+      for (const forbidden of ['.env', '.env.local', '.env.production', '.npmrc', '.git/config', '.changes/secret.key']) {
         const res = await registry.execute({ id: `deny-${forbidden}`, name: 'read_file', arguments: { path: forbidden } }, new AbortController().signal, 4096)
         expect(res.status).toBe('error')
         expect(res.output).toBe('path_denied')

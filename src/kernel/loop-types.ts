@@ -252,7 +252,7 @@ export type LoopTraceRecord = TraceEnvelope & (
   | { readonly type: 'model_request'; readonly requestId: string; readonly snapshot: Readonly<Record<string, unknown>> }
   | { readonly type: 'model_response'; readonly requestId: string; readonly response: ModelResponse; readonly durationMs?: number }
   | { readonly type: 'tool_result'; readonly requestId: string; readonly result: ToolResult; readonly durationMs?: number }
-  | { readonly type: 'hook_event'; readonly hook: string; readonly phase: 'before_model' | 'before_tool' | 'after_tool' | 'model_retry' | 'reactive_compaction'; readonly action: string; readonly detail?: string }
+  | { readonly type: 'hook_event'; readonly hook: string; readonly phase: 'before_model' | 'before_tool' | 'after_tool' | 'model_retry' | 'reactive_compaction' | 'truncation_recovery'; readonly action: string; readonly detail?: string }
   | { readonly type: 'round_finished'; readonly stopReason: StopReason; readonly detail?: string; readonly durationMs?: number }
 )
 
@@ -361,6 +361,15 @@ export interface LoopOptions {
   readonly reactiveCompaction?: boolean
   /** 整次运行内允许触发响应式压缩重试的最大次数（默认 1，防无限重试循环）。 */
   readonly maxReactiveCompactions?: number
+  /** 遇模型单步输出截断（finishReason=length）时是否允许自动注入拆分提醒并提档输出上限重试（默认 false，保留基线契约）。 */
+  readonly recoverOnTruncation?: boolean
+  /** 整次运行内允许触发截断自愈的最大次数（默认 1）。 */
+  readonly maxTruncationRecoveries?: number
+  /**
+   * 预算判定时对 Prompt Cache 命中输入 Token（cachedInputTokens）的折算权重（0..1，默认 1 保持名义全额计费基线；
+   * 设为 0.1 时与主流供应商缓存读取 10% 计费对齐，避免高命中缓存提前触发 token_budget 熔断；名义 usage 仍如实记录）。
+   */
+  readonly cacheTokenBudgetWeight?: number
 }
 
 /** Loop 返回结果；completed 只表示交互结束，不表示外部任务验收通过。 */

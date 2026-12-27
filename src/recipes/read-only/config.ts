@@ -1,6 +1,7 @@
 /** 本 Recipe 的本地配置加载：只解析，不执行 .env，也不输出任何凭证值。 */
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { parseEnv } from 'node:util'
 import type { LoopBudget, ThinkingMode } from '../../kernel/index.js'
 import type { ChatModelOptions } from '../../plugins/model-openai-chat/index.js'
@@ -11,20 +12,49 @@ export interface ReadonlyConfig {
   budget: LoopBudget
 }
 
-/** 用户未覆盖时使用的 Recipe 底线；内核本身不持有供应商/应用默认值。 */
-export const defaultBudget: LoopBudget = {
-  maxSteps: 8, maxDurationMs: 120_000, modelTimeoutMs: 60_000, toolTimeoutMs: 5_000,
-  maxOutputTokens: 8_192, maxTotalTokens: 60_000, maxToolOutputBytes: 16_384,
+/** 跨项目 `.env` 分层回退选项（优先级：进程 env > 目标项目 `.env` > `~/.harnevo/.env` > fallbackRoots `.env`）。 */
+export interface LoadConfigOptions {
+  /** 可选回退配置根目录列表（例如启动时的原工作区），当目标业务项目不含 `.env` 时复用模型配置。 */
+  readonly fallbackRoots?: readonly string[]
+  /** 可覆盖用户家目录（默认 os.homedir()），便于隔离测试。 */
+  readonly homeDir?: string
 }
 
-export async function loadConfig(root: string): Promise<ReadonlyConfig> {
-  let file: NodeJS.Dict<string> = {}
-  try { file = parseEnv(await readFile(join(root, '.env'), 'utf8')) }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('model_env_unreadable') }
-  const env = { ...file, ...process.env }
+/** 用户未覆盖时使用的 Recipe 底线（面向现代百万上下文模型尺度）；内核本身不持有供应商/应用默认值。 */
+export const defaultBudget: LoopBudget = {
+  maxSteps: 16, maxDurationMs: 180_000, modelTimeoutMs: 120_000, toolTimeoutMs: 15_000,
+  maxOutputTokens: 16_384, maxTotalTokens: 300_000, maxToolOutputBytes: 32_768,
+}
+
+async function readEnvFileOptional(filePath: string, strictUnreadable: boolean): Promise<NodeJS.Dict<string>> {
+  try {
+    return parseEnv(await readFile(filePath, 'utf8'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    if (strictUnreadable) throw new Error('model_env_unreadable')
+    return {}
+  }
+}
+
+export async function loadConfig(root: string, options: LoadConfigOptions = {}): Promise<ReadonlyConfig> {
+  const home = resolve(options.homeDir ?? homedir())
+  const mergedFileEnv: NodeJS.Dict<string> = {}
+
+  // 1. 低优先级：回退启动目录 .env（如从 harnevo 仓库启动后切去外部业务项目）
+  for (const fallbackRoot of [...(options.fallbackRoots ?? [])].reverse()) {
+    const resolvedFallback = resolve(fallbackRoot)
+    if (resolvedFallback === resolve(root)) continue
+    Object.assign(mergedFileEnv, await readEnvFileOptional(join(resolvedFallback, '.env'), false))
+  }
+  // 2. 中优先级：全局用户配置 ~/.harnevo/.env
+  Object.assign(mergedFileEnv, await readEnvFileOptional(join(home, '.harnevo', '.env'), false))
+  // 3. 高优先级：当前项目根目录 .env
+  Object.assign(mergedFileEnv, await readEnvFileOptional(join(root, '.env'), true))
+
+  const env = { ...mergedFileEnv, ...process.env }
   const required = (name: string) => {
     const value = env[name]?.trim()
-    if (!value) throw new Error(`缺少模型配置 ${name}，请填写工作区 .env。`)
+    if (!value) throw new Error(`缺少模型配置 ${name}，请填写项目 .env 或全局 ~/.harnevo/.env。`)
     return value
   }
   if (env.HARNEVO_MODEL_PROTOCOL !== 'openai-chat-completions') throw new Error('当前只支持 HARNEVO_MODEL_PROTOCOL=openai-chat-completions。')

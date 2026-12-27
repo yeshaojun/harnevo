@@ -70,7 +70,17 @@ export async function runLoop(
   let hasCachedTokens = false
   let cacheCreationInputTokensTotal = 0
   let hasCacheCreationTokens = false
-  let lastStepInputTokens = 0
+  let lastStepEffectiveInputTokens = 0
+  const cacheBudgetWeight =
+    typeof options.cacheTokenBudgetWeight === 'number' &&
+    Number.isFinite(options.cacheTokenBudgetWeight)
+      ? Math.min(1, Math.max(0, options.cacheTokenBudgetWeight))
+      : 1
+  const computeEffectiveBudgetTokens = (): number => {
+    const cached = hasCachedTokens ? Math.min(usage.inputTokens, cachedInputTokensTotal) : 0
+    const uncached = Math.max(0, usage.inputTokens - cached)
+    return Math.round(uncached + cached * cacheBudgetWeight) + usage.outputTokens
+  }
   const result = (stopReason: LoopResult['stopReason'], detail?: string): LoopResult => ({
     roundId, output, stopReason, detail, durationMs: Math.max(0, Math.round(performance.now() - start)),
     ...(usageKnown && seq > 0
@@ -105,6 +115,9 @@ export async function runLoop(
   let forcedWrapUp: { readonly reminder: string; readonly reason: string } | undefined
   let reactiveCompactionCount = 0
   const maxReactiveCompactions = Math.max(0, Math.floor(options.maxReactiveCompactions ?? 1))
+  let truncationRecoveryCount = 0
+  const maxTruncationRecoveries = Math.max(0, Math.floor(options.maxTruncationRecoveries ?? 1))
+  let escalatedOutputTokens: number | undefined
   let closing: ReturnType<typeof deadline> | undefined
 
   async function emit(payload: Payload, terminal = false, signal = run.signal): Promise<void> {
@@ -182,20 +195,20 @@ export async function runLoop(
       }
 
       const wrapUpRatio = options.wrapUpTokenRatio ?? 0.85
-      const totalTokensSoFar = usage.inputTokens + usage.outputTokens
-      const remainingTokens = options.budget.maxTotalTokens - totalTokensSoFar
-      // Why: 若本步仍开放工具，至少要承担「本步调用 + 下一步无工具收尾」两步开销；
-      // 提前按 2.1x lastStepInputTokens + 收尾输出预留判定，确保收尾步本身落在 maxTotalTokens 红线内体面 completed。
+      const effectiveTokensSoFar = computeEffectiveBudgetTokens()
+      const remainingTokens = options.budget.maxTotalTokens - effectiveTokensSoFar
+      // Why: 若本步仍开放工具，至少要承担「本步调用 + 下一步无工具收尾」两步等效开销；
+      // 提前按 2.1x lastStepEffectiveInputTokens + 收尾输出预留判定，确保收尾步本身落在 maxTotalTokens 红线内体面 completed。
       const estimatedWrapUpNeed =
-        lastStepInputTokens > 0
-          ? Math.ceil(lastStepInputTokens * 2.1) + Math.min(options.budget.maxOutputTokens, 3_072)
+        lastStepEffectiveInputTokens > 0
+          ? Math.ceil(lastStepEffectiveInputTokens * 2.1) + Math.min(options.budget.maxOutputTokens, 3_072)
           : 0
       const isBudgetWrapUpStep =
         Boolean(options.gracefulWrapUp) &&
         step > 0 &&
         (step === options.budget.maxSteps - 1 ||
           (usageKnown &&
-            (totalTokensSoFar >= Math.floor(options.budget.maxTotalTokens * wrapUpRatio) ||
+            (effectiveTokensSoFar >= Math.floor(options.budget.maxTotalTokens * wrapUpRatio) ||
               (estimatedWrapUpNeed > 0 && remainingTokens <= estimatedWrapUpNeed))))
       const activeForcedWrapUp = forcedWrapUp
       const isWrapUpStep = Boolean(activeForcedWrapUp) || isBudgetWrapUpStep
@@ -257,7 +270,7 @@ export async function runLoop(
                   messages: context,
                   tools: isWrapUpStep ? [] : ports.tools.definitions,
                   ...(options.thinking ? { thinking: options.thinking } : {}),
-                  maxOutputTokens: options.budget.maxOutputTokens,
+                  maxOutputTokens: escalatedOutputTokens ?? options.budget.maxOutputTokens,
                 },
                 model.signal,
               ),
@@ -310,16 +323,20 @@ export async function runLoop(
       if (measured && Number.isSafeInteger(measured.inputTokens) && measured.inputTokens >= 0 && Number.isSafeInteger(measured.outputTokens) && measured.outputTokens >= 0) {
         usage.inputTokens += measured.inputTokens
         usage.outputTokens += measured.outputTokens
-        lastStepInputTokens = measured.inputTokens
+        let stepCached = 0
         if (
           typeof measured.cachedInputTokens === 'number' &&
           Number.isSafeInteger(measured.cachedInputTokens) &&
           measured.cachedInputTokens >= 0 &&
           measured.cachedInputTokens <= measured.inputTokens
         ) {
+          stepCached = measured.cachedInputTokens
           cachedInputTokensTotal += measured.cachedInputTokens
           hasCachedTokens = true
         }
+        lastStepEffectiveInputTokens = Math.round(
+          Math.max(0, measured.inputTokens - stepCached) + stepCached * cacheBudgetWeight,
+        )
         if (
           typeof measured.cacheCreationInputTokens === 'number' &&
           Number.isSafeInteger(measured.cacheCreationInputTokens) &&
@@ -342,12 +359,38 @@ export async function runLoop(
         for (const call of calls) seenCalls.add(call.id)
         pending = [...calls]
       }
-      if (response.finishReason === 'length') throw new LoopFault('error', 'model_truncated')
+      if (response.finishReason === 'length') {
+        const canRecoverTruncation =
+          Boolean(options.recoverOnTruncation) &&
+          truncationRecoveryCount < maxTruncationRecoveries &&
+          !activeForcedWrapUp &&
+          step + 1 < options.budget.maxSteps &&
+          usageKnown &&
+          computeEffectiveBudgetTokens() < options.budget.maxTotalTokens
+        if (canRecoverTruncation) {
+          truncationRecoveryCount += 1
+          pending = []
+          output = ''
+          escalatedOutputTokens = Math.min(16_384, Math.max(options.budget.maxOutputTokens, options.budget.maxOutputTokens * 2))
+          pendingReminders.push(
+            '[输出截断自愈提醒] 你上一步的响应因达到单次输出 Token 上限（finish_reason=length）被截断，相关工具调用未生效。请缩短单次输出体量：一次只写 1 个文件；超过 150 行的大文件请先用 write_file 写前半段，再用 write_file(..., append=true) 分块追加后半段。',
+          )
+          await emit({
+            type: 'hook_event',
+            hook: 'truncation_recovery',
+            phase: 'truncation_recovery',
+            action: 'retry_after_truncation',
+            detail: `escalatedMaxOutputTokens=${escalatedOutputTokens}`,
+          })
+          continue
+        }
+        throw new LoopFault('error', 'model_truncated')
+      }
       if (response.finishReason === 'refusal') throw new LoopFault('error', 'model_refused')
       if (!['stop', 'tool_calls'].includes(response.finishReason) || (response.finishReason === 'stop') === Boolean(calls.length)) {
         throw new LoopFault('error', 'invalid_model_response')
       }
-      if (usage.inputTokens + usage.outputTokens > options.budget.maxTotalTokens) throw new LoopFault('budget_exceeded', 'token_budget')
+      if (computeEffectiveBudgetTokens() > options.budget.maxTotalTokens) throw new LoopFault('budget_exceeded', 'token_budget')
       if (!calls.length) {
         if (!output.trim()) throw new LoopFault('error', 'invalid_model_response')
         if (LEAKED_TOOL_MARKUP_PATTERN.test(output)) {
@@ -365,7 +408,7 @@ export async function runLoop(
       messages.push(response.message)
       if (step + 1 >= options.budget.maxSteps) throw new LoopFault('max_steps', 'max_steps')
       if (!usageKnown) throw new LoopFault('error', 'usage_unavailable')
-      if (usage.inputTokens + usage.outputTokens >= options.budget.maxTotalTokens) throw new LoopFault('budget_exceeded', 'token_budget')
+      if (computeEffectiveBudgetTokens() >= options.budget.maxTotalTokens) throw new LoopFault('budget_exceeded', 'token_budget')
 
       const maxConcurrency = Math.max(1, options.maxToolConcurrency ?? DEFAULT_MAX_TOOL_CONCURRENCY)
       const isSafe = (call: ToolCall) => (ports.tools.isConcurrencySafe ? ports.tools.isConcurrencySafe(call) : false)

@@ -38,8 +38,10 @@ const HIGH_RISK_RULES: readonly CommandRule[] = [
   },
   {
     id: 'remote_pipe_exec',
-    reason: '禁止将远程下载内容直接管道交给 Shell 执行',
-    pattern: /\b(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|zsh|dash|python3?|node)\b/i,
+    reason: '禁止将远程下载内容直接管道交给 Shell 或解释器执行',
+    // Why: 严格拦截 `curl/wget ... | sh/bash/zsh/dash` 及无 `-c`/`-e` 的 `| python3` / `| node`（直接把远程流当代码执行），
+    // 同时放行 `curl ... | python3 -c "json.load(sys.stdin)"` 或 `| node -e "..."` 这类仅解析 stdin 数据的安全调试命令。
+    pattern: /\b(?:curl|wget)\b[^|]*\|\s*(?:(?:sh|bash|zsh|dash)\b|(?:python3?|node)(?!\s+(?:-[a-zA-Z]*[ce]\b|--eval\b))(?:\s|$))/i,
   },
   {
     id: 'env_or_secret_dump',

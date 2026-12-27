@@ -44,7 +44,7 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
             <span id="nav-eval-count" class="nav-count">0</span>
           </button>
         </nav>
-        <span id="workspace-badge" class="pill pill-mono">${escapeHtml(payload.workspaceName)}</span>
+        <button type="button" id="workspace-badge" class="pill pill-mono pill-btn project-switcher-btn" title="点击切换或添加项目工作目录">${escapeHtml(payload.workspaceName)} ▾</button>
         <label class="permission-picker" title="统一权限模式（空闲时可随时切换，无需重启）">
           <span class="permission-picker-label">权限</span>
           <select id="permission-select" class="permission-select" aria-label="权限模式选择">
@@ -147,6 +147,35 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
         <div id="inspector-summary" class="inspector-summary" style="display:none"></div>
         <div id="inspector-body" class="inspector-body"></div>
       </aside>
+    </div>
+  </div>
+
+  <div id="project-modal" class="project-modal" style="display:none" role="dialog" aria-modal="true" aria-label="项目与工作目录管理">
+    <div class="project-modal-backdrop" data-close-project-modal="1"></div>
+    <div class="project-modal-card">
+      <div class="project-modal-head">
+        <div>
+          <div class="project-modal-title">项目工作目录 (Project)</div>
+          <div class="project-modal-sub">切换项目会自动隔离会话/轨迹/Skills，清空免审批授权并回落权限为 ask</div>
+        </div>
+        <button type="button" id="project-modal-close-btn" class="icon-btn" title="关闭">✕</button>
+      </div>
+      <div class="project-add-bar">
+        <input type="text" id="project-path-input" class="project-path-input" placeholder="输入本地目录路径，例如 ~/work/my-app 或 /Volumes/..." aria-label="项目目录路径" />
+        <button type="button" id="project-open-btn" class="btn-project-primary">打开项目</button>
+        <button type="button" id="project-pick-btn" class="icon-btn" title="调用系统原生文件夹选择框">📂 选择目录…</button>
+        <button type="button" id="project-browse-toggle-btn" class="icon-btn" title="在弹窗内浏览本地文件夹">浏览</button>
+      </div>
+      <div id="project-browser" class="project-browser" style="display:none">
+        <div class="project-browser-bar">
+          <button type="button" id="browser-up-btn" class="icon-btn" style="height:26px;padding:0 8px;">↑ 上级</button>
+          <span id="browser-current-path" class="project-browser-path"></span>
+          <button type="button" id="browser-select-current-btn" class="btn-project-primary" style="height:26px;padding:0 10px;font-size:12px;">选择此目录</button>
+        </div>
+        <div id="browser-entry-list" class="project-browser-list"></div>
+      </div>
+      <div class="project-list-title">最近与已登记项目</div>
+      <div id="project-list" class="project-list"></div>
     </div>
   </div>
 

@@ -23,6 +23,17 @@ import type {
   ApprovalResolution,
   PermissionMode,
 } from '../plugins/permission/index.js'
+import {
+  ProjectRegistryStore,
+  browseLocalDirectory,
+  deriveProjectId,
+  detectGitInfo,
+  pickNativeDirectory,
+  resolveProjectRunsDirectory,
+  type DirectoryBrowseResult,
+  type NativeDirectoryPickResult,
+  type ProjectInfo,
+} from '../plugins/project-registry/index.js'
 import { createTextRedactor } from '../plugins/redaction/index.js'
 import {
   FileStateStore,
@@ -80,6 +91,9 @@ export interface SessionManagerOptions {
   readonly contextStrategy?: ContextStrategy
   readonly workspaceRoot?: string
   readonly runsDirectory?: string
+  readonly projectRegistryFilePath?: string
+  readonly homeDir?: string
+  readonly pickDirectory?: (initialPath?: string) => Promise<NativeDirectoryPickResult>
   readonly createRuntime?: (options: UnifiedRecipeOptions) => Promise<UnifiedRuntime>
   readonly recipeOptions?: UnifiedRecipeOptions
 }
@@ -135,12 +149,19 @@ function formatTurnHint(stopReason: string, detail?: string): string | undefined
  * 使 HTTP 层只负责鉴权与路由，且行为测试可直接覆盖无网络与含网络两层契约。
  */
 export class WorkbenchSessionManager {
-  readonly workspaceRoot: string
-  readonly runsDirectory: string
-  readonly evalsDirectory: string
-  readonly sessionsDirectory: string
+  private _workspaceRoot: string
+  private _runsDirectory: string
+  private _evalsDirectory: string
+  private _sessionsDirectory: string
+  private _projectId: string
+  private _projectStorageMode: 'local' | 'isolated' = 'local'
+  private _gitBranch: string | undefined
+  private readonly bootstrapWorkspaceRoot: string
+  private readonly explicitRunsDirectory: string | undefined
+  private readonly projectStore: ProjectRegistryStore
+  private readonly secretHints: readonly string[]
 
-  private readonly stateStore: FileStateStore
+  private stateStore: FileStateStore
   private persistChain: Promise<void> = Promise.resolve()
   private recoveredInterruptedTurns = 0
   private corruptedSessionFiles: string[] = []
@@ -160,23 +181,53 @@ export class WorkbenchSessionManager {
   private activeRunPromise: Promise<void> | null = null
   private activeTraceFileName: string | undefined
   private pendingApproval: PendingApprovalEntry | null = null
+  private switchingProject = false
   private disposed = false
+
+  get workspaceRoot(): string {
+    return this._workspaceRoot
+  }
+  get runsDirectory(): string {
+    return this._runsDirectory
+  }
+  get evalsDirectory(): string {
+    return this._evalsDirectory
+  }
+  get sessionsDirectory(): string {
+    return this._sessionsDirectory
+  }
 
   constructor(private readonly options: SessionManagerOptions = {}) {
     this.currentPermissionMode =
       options.permissionMode ?? (options.mode ? fromLegacyHarnessMode(options.mode) : 'ask')
     this.contextStrategy = options.contextStrategy ?? options.recipeOptions?.contextStrategy ?? 'managed'
-    this.workspaceRoot = resolve(options.workspaceRoot ?? process.cwd())
-    this.runsDirectory = resolve(options.runsDirectory ?? join(this.workspaceRoot, 'runs'))
-    this.evalsDirectory = join(this.runsDirectory, 'evals')
-    this.sessionsDirectory = join(this.runsDirectory, 'sessions')
-    const secretHints = [
+    this._workspaceRoot = resolve(options.workspaceRoot ?? process.cwd())
+    this.bootstrapWorkspaceRoot = this._workspaceRoot
+    this._projectId = deriveProjectId(this._workspaceRoot)
+    this.explicitRunsDirectory = options.runsDirectory ? resolve(options.runsDirectory) : undefined
+    this._runsDirectory = this.explicitRunsDirectory ?? join(this._workspaceRoot, 'runs')
+    this._evalsDirectory = join(this._runsDirectory, 'evals')
+    this._sessionsDirectory = join(this._runsDirectory, 'sessions')
+    this.secretHints = [
       options.recipeOptions?.model?.apiKey,
       process.env.HARNEVO_MODEL_API_KEY,
     ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    // Why: 若测试注入了显式 runsDirectory 或 model 替身且未指定 registryFilePath，将项目注册表隔离到工作区 runs 旁，绝不污染宿主机 ~/.harnevo/projects.json。
+    const isolatedTestRegistry =
+      !options.projectRegistryFilePath && (Boolean(options.runsDirectory) || Boolean(options.recipeOptions?.model))
+        ? join(this._runsDirectory, '.harnevo-projects.test.json')
+        : undefined
+    this.projectStore = new ProjectRegistryStore({
+      ...(options.projectRegistryFilePath
+        ? { registryFilePath: options.projectRegistryFilePath }
+        : isolatedTestRegistry
+          ? { registryFilePath: isolatedTestRegistry }
+          : {}),
+      ...(options.homeDir ? { homeDir: options.homeDir } : {}),
+    })
     this.stateStore = new FileStateStore({
-      directory: this.sessionsDirectory,
-      redactText: createTextRedactor(secretHints),
+      directory: this._sessionsDirectory,
+      redactText: createTextRedactor(this.secretHints),
     })
   }
 
@@ -188,16 +239,31 @@ export class WorkbenchSessionManager {
     return this.runtime?.permissionMode ?? this.currentPermissionMode
   }
 
-  /** 初始化底层统一 Runtime；配置缺失时记录可读错误但不阻止查看历史轨迹。 */
-  async initialize(): Promise<void> {
+  /** 根据当前 `_workspaceRoot` 与 `_runsDirectory` 挂载 Runtime 并恢复磁盘持久化会话。 */
+  private async mountActiveWorkspace(): Promise<void> {
+    this._evalsDirectory = join(this._runsDirectory, 'evals')
+    this._sessionsDirectory = join(this._runsDirectory, 'sessions')
+    this.stateStore = new FileStateStore({
+      directory: this._sessionsDirectory,
+      redactText: createTextRedactor(this.secretHints),
+    })
+
+    const git = await detectGitInfo(this._workspaceRoot)
+    this._gitBranch = git.gitBranch
+
     const factory = this.options.createRuntime ?? createUnifiedRuntime
+    const fallbackConfigRoots = [
+      ...(this.options.recipeOptions?.fallbackConfigRoots ?? []),
+      this.bootstrapWorkspaceRoot,
+    ]
     try {
       this.runtime = await factory({
         ...this.options.recipeOptions,
+        fallbackConfigRoots,
         permissionMode: this.currentPermissionMode,
         contextStrategy: this.contextStrategy,
-        workspaceRoot: this.workspaceRoot,
-        runsDirectory: this.runsDirectory,
+        workspaceRoot: this._workspaceRoot,
+        runsDirectory: this._runsDirectory,
         approvalHandler: (request, signal) => this.handleApprovalRequest(request, signal),
         onContextSnapshot: (stats) => {
           this.lastContextStats = stats
@@ -220,10 +286,11 @@ export class WorkbenchSessionManager {
       this.runtimeError = undefined
     } catch (error) {
       this.runtime = null
-      this.runtimeError = error instanceof Error ? error.message : '运行时初始化失败，请检查工作区 .env 配置。'
+      this.runtimeError = error instanceof Error ? error.message : '运行时初始化失败，请检查项目 .env 或全局 ~/.harnevo/.env 配置。'
     }
-    // 从磁盘恢复历史持久化会话并对崩溃遗留的 running 轮次执行副作用核对
-    const loaded = await this.stateStore.loadAndRecover(this.runsDirectory)
+
+    // 从磁盘恢复目标项目的历史持久化会话并对崩溃遗留的 running 轮次执行副作用核对
+    const loaded = await this.stateStore.loadAndRecover(this._runsDirectory)
     this.recoveredInterruptedTurns = loaded.recoveredInterruptedTurns
     this.corruptedSessionFiles = [...loaded.corruptedFiles]
     for (const persisted of loaded.sessions) {
@@ -245,6 +312,136 @@ export class WorkbenchSessionManager {
     }
   }
 
+  /** 初始化底层统一 Runtime；配置缺失时记录可读错误但不阻止查看历史轨迹。 */
+  async initialize(): Promise<void> {
+    const reg = await this.projectStore.registerAndActivate(this._workspaceRoot)
+    if (reg.ok) {
+      this._workspaceRoot = reg.project.path
+      this._projectId = reg.project.id
+      this._projectStorageMode = this.explicitRunsDirectory ? 'local' : reg.project.storageMode
+      if (!this.explicitRunsDirectory && !this.options.recipeOptions?.model) {
+        this._runsDirectory = reg.runsDirectory
+      }
+    } else if (!this.explicitRunsDirectory && !this.options.recipeOptions?.model) {
+      const resolved = await resolveProjectRunsDirectory(this._workspaceRoot, this.options.homeDir)
+      this._runsDirectory = resolved.runsDirectory
+      this._projectStorageMode = resolved.storageMode
+    }
+    await this.mountActiveWorkspace()
+  }
+
+  /** 列出全部已登记项目摘要（含当前活跃标识与 Git 分支）。 */
+  async listProjects(): Promise<readonly ProjectInfo[]> {
+    return this.projectStore.listProjects(this._workspaceRoot)
+  }
+
+  /**
+   * 热切换当前活跃项目工作目录（顶级 Agent 严格隔离边界）：
+   * 1. 运行中或有挂起审批时严格拒绝（409）；
+   * 2. 校验目录合法性并拦截系统高危根目录；
+   * 3. 排空旧项目持久化并完整 dispose() 旧 Runtime；
+   * 4. 强制清空全部免审批授权并将权限模式回落至安全默认 ask；
+   * 5. 重建目标项目 Runtime、加载其独立会话/轨迹并向 SSE 广播 `project_switched`。
+   */
+  async switchProject(rawPath: string): Promise<
+    | { readonly ok: true; readonly project: ProjectInfo; readonly state: WorkbenchStateSnapshot; readonly projects: readonly ProjectInfo[] }
+    | { readonly ok: false; readonly statusCode: number; readonly code: string; readonly message: string }
+  > {
+    if (this.disposed) {
+      return { ok: false, statusCode: 410, code: 'workbench_disposed', message: '工作台已关闭。' }
+    }
+    if (this.activeRun || this.pendingApproval || this.switchingProject) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'cannot_switch_project_while_running',
+        message: '任务运行中或存在待处理审批，禁止切换项目；请等待完成或先停止当前任务。',
+      }
+    }
+
+    const reg = await this.projectStore.registerAndActivate(rawPath)
+    if (!reg.ok) {
+      const statusCode = reg.code === 'forbidden_system_dir' ? 403 : 400
+      return { ok: false, statusCode, code: reg.code, message: reg.message }
+    }
+
+    // 目标已是当前项目时，只需刷新注册表活跃时间并返回最新状态
+    if (reg.project.path === this._workspaceRoot) {
+      const [state, projects] = await Promise.all([this.getState(), this.listProjects()])
+      return { ok: true, project: reg.project, state, projects }
+    }
+
+    this.switchingProject = true
+    try {
+      await this.flushPersistence()
+      const oldRuntime = this.runtime
+      this.runtime = null
+      if (oldRuntime) {
+        await oldRuntime.dispose()
+      }
+
+      // 彻底清空上一项目的内存状态、授权与历史事件缓冲，杜绝跨项目串味
+      this.sessions.clear()
+      this.liveTraces.clear()
+      this.lastContextStats = null
+      this.activeTraceFileName = undefined
+      this.eventHistory.length = 0
+      // 强制安全降权：切换项目后自动回落至 ask 且清空一切会话授权
+      this.currentPermissionMode = 'ask'
+
+      this._workspaceRoot = reg.project.path
+      this._projectId = reg.project.id
+      this._projectStorageMode = reg.project.storageMode
+      this._runsDirectory = reg.runsDirectory
+
+      await this.mountActiveWorkspace()
+
+      const [state, projects] = await Promise.all([this.getState(), this.listProjects()])
+      this.publish({
+        type: 'project_switched',
+        project: reg.project,
+        state,
+      })
+      return { ok: true, project: reg.project, state, projects }
+    } finally {
+      this.switchingProject = false
+    }
+  }
+
+  /** 仅从注册表移除指定项目记录（禁止移除当前活跃项目，绝不删除磁盘文件）。 */
+  async removeProject(projectId: string): Promise<
+    | { readonly ok: true; readonly projects: readonly ProjectInfo[] }
+    | { readonly ok: false; readonly statusCode: number; readonly code: string; readonly message: string }
+  > {
+    if (projectId === this._projectId) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'cannot_remove_active_project',
+        message: '无法移除当前正在使用的项目，请先切换到其他项目。',
+      }
+    }
+    const removed = await this.projectStore.removeProject(projectId)
+    if (!removed) {
+      return { ok: false, statusCode: 404, code: 'project_not_found', message: '目标项目记录不存在。' }
+    }
+    const projects = await this.listProjects()
+    return { ok: true, projects }
+  }
+
+  /** 受控浏览本地目录（仅列子目录，不读文件内容）。 */
+  async browseDirectory(rawPath?: string): Promise<
+    { readonly ok: true; readonly data: DirectoryBrowseResult } | { readonly ok: false; readonly message: string }
+  > {
+    return browseLocalDirectory(rawPath || this._workspaceRoot, this.options.homeDir)
+  }
+
+  /** 调起操作系统原生文件夹选择器（macOS）或返回降级提示。 */
+  async pickDirectory(): Promise<NativeDirectoryPickResult> {
+    const picker = this.options.pickDirectory ?? pickNativeDirectory
+    return picker(this._workspaceRoot)
+  }
+
   /** 读取当前工作台状态快照。 */
   async getState(): Promise<WorkbenchStateSnapshot> {
     const [traces, evals] = await Promise.all([
@@ -263,6 +460,10 @@ export class WorkbenchSessionManager {
       skills: this.runtime ? [...this.runtime.skills] : [],
       workspaceName: basename(this.workspaceRoot) || this.workspaceRoot,
       workspaceRoot: this.workspaceRoot,
+      projectId: this._projectId,
+      projectStorageMode: this._projectStorageMode,
+      ...(this._gitBranch ? { gitBranch: this._gitBranch } : {}),
+      nativePickerSupported: Boolean(this.options.pickDirectory) || process.platform === 'darwin',
       runsDirectoryName: basename(this.runsDirectory),
       runtimeReady: Boolean(this.runtime && !this.disposed),
       ...(this.runtimeError ? { runtimeError: this.runtimeError } : {}),
@@ -1027,7 +1228,8 @@ export class WorkbenchSessionManager {
       | Omit<Extract<WorkbenchStreamEvent, { type: 'approval_required' }>, 'id' | 'at'>
       | Omit<Extract<WorkbenchStreamEvent, { type: 'approval_resolved' }>, 'id' | 'at'>
       | Omit<Extract<WorkbenchStreamEvent, { type: 'context_stats' }>, 'id' | 'at'>
-      | Omit<Extract<WorkbenchStreamEvent, { type: 'text_delta' }>, 'id' | 'at'>,
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'text_delta' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'project_switched' }>, 'id' | 'at'>,
   ): void {
     const event = {
       ...payload,

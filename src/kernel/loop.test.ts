@@ -601,4 +601,60 @@ describe('kernel/loop · minimal contracts', () => {
     expect(res.output).toContain('提前一步优雅收尾')
     expect(h.requests[1]?.tools).toEqual([])
   })
+
+  it('recovers once from finishReason=length when recoverOnTruncation is enabled by escalating maxOutputTokens and injecting split reminder', async () => {
+    const truncated: ModelResponse = {
+      message: { role: 'assistant', content: '半截截断正文', toolCalls: [] },
+      finishReason: 'length',
+      usage: { inputTokens: 1_000, outputTokens: 4_096 },
+    }
+    const h = harness([truncated, answer('已按分块策略完成写入。')])
+    const res = await runLoop('写大文件', h.ports, {
+      ...options,
+      recoverOnTruncation: true,
+      maxTruncationRecoveries: 1,
+      budget: { ...options.budget, maxOutputTokens: 4_096, maxTotalTokens: 30_000 },
+    })
+
+    expect(res.stopReason).toBe('completed')
+    expect(res.output).toBe('已按分块策略完成写入。')
+    expect(h.requests).toHaveLength(2)
+    expect(h.requests[1]?.maxOutputTokens).toBe(8_192)
+    const reminder = h.requests[1]?.messages.at(-1)
+    expect(reminder?.role === 'user' && reminder.content).toContain('[输出截断自愈提醒]')
+    expect(h.records.some(r => r.type === 'hook_event' && r.phase === 'truncation_recovery')).toBe(true)
+
+    // 若连续两次都截断（超出 maxTruncationRecoveries），仍须诚实失败为 model_truncated
+    const h2 = harness([truncated, truncated])
+    const res2 = await runLoop('持续截断', h2.ports, {
+      ...options,
+      recoverOnTruncation: true,
+      maxTruncationRecoveries: 1,
+      budget: { ...options.budget, maxOutputTokens: 4_096, maxTotalTokens: 30_000 },
+    })
+    expect(res2.stopReason).toBe('error')
+    expect(res2.detail).toBe('model_truncated')
+  })
+
+  it('discounts cachedInputTokens by cacheTokenBudgetWeight for budget enforcement while reporting full nominal usage', async () => {
+    // 每步名义 input=10,000（其中 9,000 命中缓存，weight=0.1 -> 等效输入仅 1,900）+ output=100 = 2,000 等效 tok
+    // 2 步名义总计 20,200 > maxTotalTokens(10,000)，但等效总计仅 4,000 <= 10,000 -> 应正常 completed 且如实上报完整名义 usage
+    const h = harness([
+      { ...toolRequest(), usage: { inputTokens: 10_000, outputTokens: 100, cachedInputTokens: 9_000 } },
+      { ...answer('缓存折算预算下顺利完成。'), usage: { inputTokens: 10_000, outputTokens: 100, cachedInputTokens: 9_000 } },
+    ])
+    const res = await runLoop('测试缓存折算预算', h.ports, {
+      ...options,
+      cacheTokenBudgetWeight: 0.1,
+      budget: { ...options.budget, maxTotalTokens: 10_000 },
+    })
+
+    expect(res.stopReason).toBe('completed')
+    expect(res.output).toBe('缓存折算预算下顺利完成。')
+    expect(res.usage).toEqual({
+      inputTokens: 20_000,
+      outputTokens: 200,
+      cachedInputTokens: 18_000,
+    })
+  })
 })

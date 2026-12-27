@@ -108,6 +108,9 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
     contextStrategy: options.contextStrategy,
     workspaceRoot,
     runsDirectory: options.runsDirectory,
+    projectRegistryFilePath: options.projectRegistryFilePath,
+    homeDir: options.homeDir,
+    pickDirectory: options.pickDirectory,
     createRuntime: options.createRuntime,
     recipeOptions: options.recipeOptions,
   })
@@ -262,6 +265,41 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
         return
       }
 
+      if (method === 'GET' && pathname === '/api/projects') {
+        const projects = await manager.listProjects()
+        sendJson(res, 200, { projects, activeProjectPath: manager.workspaceRoot })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/projects/switch') {
+        const body = await readJsonBody(req)
+        const targetPath = typeof body.path === 'string' ? body.path : ''
+        const outcome = await manager.switchProject(targetPath)
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/projects/pick') {
+        const picked = await manager.pickDirectory()
+        sendJson(res, 200, picked)
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/fs/browse') {
+        const rawPath = requestUrl.searchParams.get('path') ?? undefined
+        const browsed = await manager.browseDirectory(rawPath)
+        if (!browsed.ok) {
+          sendJson(res, 400, { code: 'browse_failed', message: browsed.message })
+          return
+        }
+        sendJson(res, 200, browsed.data)
+        return
+      }
+
       if (method === 'GET' && pathname === '/api/traces') {
         const traces = await manager.listTraces()
         sendJson(res, 200, { traces })
@@ -342,6 +380,16 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
           return
         }
         sendJson(res, 200, trace)
+        return
+      }
+
+      if (method === 'DELETE' && segments.length === 3 && segments[0] === 'api' && segments[1] === 'projects') {
+        const outcome = await manager.removeProject(segments[2]!)
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
         return
       }
 

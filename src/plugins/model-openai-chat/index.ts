@@ -16,7 +16,8 @@ import {
 
 declare module 'cordis' { interface Context { model: ModelAdapter } }
 
-const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+const MAX_REQUEST_BYTES = 4 * 1024 * 1024
 const MAX_ERROR_BODY_BYTES = 4 * 1024
 const MAX_RETRY_AFTER_MS = 60_000
 const CONTEXT_LENGTH_ERROR_PATTERN =
@@ -224,7 +225,7 @@ export class OpenAIChatModel extends Service implements ModelAdapter {
       ...(request.thinking === 'enabled' ? { reasoning_effort: this.options.reasoningEffort, include_reasoning: true } : {}),
     }
     const body = JSON.stringify(payload)
-    if (Buffer.byteLength(body) > 256 * 1024) {
+    if (Buffer.byteLength(body) > MAX_REQUEST_BYTES) {
       throw new ModelError('context_length', 'model_request_too_large', { retryable: false })
     }
 

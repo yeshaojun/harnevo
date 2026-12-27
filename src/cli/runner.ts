@@ -7,7 +7,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import {
   aggregateModelUsage,
@@ -25,6 +25,12 @@ import {
   type ApprovalResolution,
   type PermissionMode,
 } from '../plugins/permission/index.js'
+import {
+  ProjectRegistryStore,
+  expandHomePath,
+  resolveProjectRunsDirectory,
+  validateProjectDirectory,
+} from '../plugins/project-registry/index.js'
 import {
   FileStateStore,
   STATE_STORE_FORMAT_VERSION,
@@ -104,20 +110,25 @@ function parseReplApprovalInput(raw: string): ApprovalResolution {
 export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Promise<number> {
   const writeOut = deps.writeOut ?? ((line: string) => process.stdout.write(`${line}\n`))
   const writeErr = deps.writeErr ?? ((line: string) => process.stderr.write(`${line}\n`))
-  const workspaceRoot = deps.workspaceRoot ?? process.cwd()
+  const bootstrapWorkspaceRoot = resolve(deps.workspaceRoot ?? process.cwd())
+  let workspaceRoot = bootstrapWorkspaceRoot
+  const projectRegistry = new ProjectRegistryStore()
   let streamedInCurrentRun = false
   const createRuntime =
     deps.createRuntime ??
-    ((
+    (async (
       _onLifecycleLog: (msg: string) => void,
       _mode: HarnessMode = 'coding',
       permissionMode: PermissionMode = 'ask',
       contextStrategy: ContextStrategy = 'managed',
     ) => {
+      const runsInfo = await resolveProjectRunsDirectory(workspaceRoot)
       return createUnifiedRuntime({
         permissionMode,
         contextStrategy,
         workspaceRoot,
+        runsDirectory: runsInfo.runsDirectory,
+        fallbackConfigRoots: [bootstrapWorkspaceRoot],
         onProgress: message => writeOut(`[progress] ${message}`),
         onTracePath: path => writeOut(`[trace] ${path}`),
         onTextDelta: (delta) => {
@@ -155,6 +166,15 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     writeErr('')
     writeErr(formatCliUsage())
     return 1
+  }
+
+  if (parsed.workspace) {
+    const check = await validateProjectDirectory(expandHomePath(parsed.workspace))
+    if (!check.ok) {
+      writeErr(`错误：${check.message}`)
+      return 1
+    }
+    workspaceRoot = check.realPath
   }
 
   // 默认模式：启动统一本地 Web 聊天、权限治理与轨迹工作台
@@ -305,8 +325,9 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
       }
     | null = null
 
-  if (isUnifiedRuntime(runtime)) {
-    runtime.setApprovalHandler((request: ApprovalRequest, signal: AbortSignal) => {
+  const bindReplApprovalHandler = (targetRuntime: HarnessRuntime) => {
+    if (!isUnifiedRuntime(targetRuntime)) return
+    targetRuntime.setApprovalHandler((request: ApprovalRequest, signal: AbortSignal) => {
       if (signal.aborted) {
         return Promise.reject(new Error('approval_aborted'))
       }
@@ -341,6 +362,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
       })
     })
   }
+  bindReplApprovalHandler(runtime)
 
   const handleInterrupt = () => {
     interrupted = true
@@ -362,7 +384,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     : formatPermissionModeLabel(parsed.permissionMode)
 
   // 统一运行时在 REPL 下接入持久化会话存储，支持跨重启 --resume 续聊与 /sessions 管理
-  const stateStore = isUnifiedRuntime(runtime)
+  let stateStore = isUnifiedRuntime(runtime)
     ? new FileStateStore({ directory: join(runtime.runsDirectory, 'sessions') })
     : null
   let currentSession: {
@@ -444,7 +466,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     }
   }
 
-  writeOut(`Harnevo 终端交互模式已启动（当前权限：${currentPermLabel}）。输入问题运行，/skills 查看技能，/usage 查看 Token 与缓存统计，/permission 切换权限，/sessions 续聊，/help 查看命令，/exit 或 Ctrl+C 退出。`)
+  writeOut(`Harnevo 终端交互模式已启动（项目：${workspaceRoot} · 当前权限：${currentPermLabel}）。输入问题运行，/project 切换项目，/skills 查看技能，/usage 查看 Token 与缓存统计，/permission 切换权限，/sessions 续聊，/help 查看命令，/exit 或 Ctrl+C 退出。`)
 
   const showPrompt = () => {
     if (isTty && !closed && !exitRequested && !interrupted) {
@@ -475,8 +497,54 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     }
     if (trimmed === '/help') {
       writeOut(
-        '可用交互命令：/help（帮助）、/skills（列出已加载技能）、/usage（查看当前会话 Token 与缓存统计）、/permission [ask|auto-edit|full-auto]（切换权限）、/grants [clear]（会话授权）、/sessions（列出历史会话）、/resume <id|latest>（恢复续聊）、/new（新建会话）、/exit 或 /quit（退出）。',
+        '可用交互命令：/help（帮助）、/project [目录路径]（查看或切换项目目录）、/skills（列出已加载技能）、/usage（查看当前会话 Token 与缓存统计）、/permission [ask|auto-edit|full-auto]（切换权限）、/grants [clear]（会话授权）、/sessions（列出历史会话）、/resume <id|latest>（恢复续聊）、/new（新建会话）、/exit 或 /quit（退出）。',
       )
+      showPrompt()
+      return
+    }
+    if (trimmed === '/project' || trimmed.startsWith('/project ')) {
+      const targetDir = trimmed.slice('/project'.length).trim()
+      if (!targetDir) {
+        writeOut(`当前项目目录：${workspaceRoot}`)
+        const recent = await projectRegistry.listProjects(workspaceRoot)
+        if (recent.length > 0) {
+          writeOut('最近项目（可用 /project <路径> 切换）：')
+          for (const p of recent.slice(0, 8)) {
+            writeOut(`  ${p.active ? '* ' : '  '}${p.name}${p.gitBranch ? ` (${p.gitBranch})` : ''} — ${p.path}`)
+          }
+        }
+        showPrompt()
+        return
+      }
+      if (!isUnifiedRuntime(runtime) || deps.createRuntime) {
+        writeOut('当前注入运行时不支持在线切换项目，请通过 harnevo chat -C <目录> 启动。')
+        showPrompt()
+        return
+      }
+      const reg = await projectRegistry.registerAndActivate(targetDir)
+      if (!reg.ok) {
+        writeOut(`切换项目失败：${reg.message}`)
+        showPrompt()
+        return
+      }
+      await runtime.dispose()
+      workspaceRoot = reg.project.path
+      try {
+        runtime = await createRuntime(
+          event => writeOut(`[lifecycle] ${event}`),
+          'coding',
+          'ask',
+          parsed.contextStrategy,
+        )
+        bindReplApprovalHandler(runtime)
+        if (isUnifiedRuntime(runtime)) {
+          stateStore = new FileStateStore({ directory: join(runtime.runsDirectory, 'sessions') })
+          createFreshReplSession()
+        }
+        writeOut(`已切换项目至：${reg.project.name}（${reg.project.path}），权限已安全回落为 ask，已开启新会话。`)
+      } catch (error) {
+        writeErr(`切换项目初始化失败：${error instanceof Error ? error.message : String(error)}`)
+      }
       showPrompt()
       return
     }

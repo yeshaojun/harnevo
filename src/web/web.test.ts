@@ -785,4 +785,136 @@ describe('web/server · end-to-end chat, trace, redaction & security contracts',
     expect(delRes.status).toBe(200)
     expect((await fetch(`${server2.url}/api/sessions/${forked.id}`)).status).toBe(404)
   })
+
+  it('switches projects cleanly via HTTP API with strict session/trace/file isolation and mandatory permission reset to ask', async () => {
+    const projectA = await mkdtemp(join(tmpdir(), 'harnevo-web-proj-a-'))
+    const projectB = await mkdtemp(join(tmpdir(), 'harnevo-web-proj-b-'))
+    const fakeHome = await mkdtemp(join(tmpdir(), 'harnevo-web-home-'))
+    try {
+      await writeFile(join(projectA, 'only-in-a.txt'), 'SECRET_FROM_PROJECT_A\n')
+      await writeFile(join(projectB, 'only-in-b.txt'), 'HELLO_FROM_PROJECT_B\n')
+
+      let step = 0
+      const transport = vi.fn<typeof fetch>(async (_url, init) => {
+        step += 1
+        const body = JSON.parse(String(init?.body)) as Record<string, any>
+        const userText = String(body.messages.find((m: { role: string }) => m.role === 'user')?.content ?? '')
+        if (userText.includes('read-a') && step === 1) {
+          return makeToolCall('only-in-a.txt')
+        }
+        if (userText.includes('read-b') && step === 3) {
+          return makeToolCall('only-in-b.txt')
+        }
+        return makeReply(`done:${body.messages.at(-1)?.content ?? ''}`)
+      })
+
+      const server = await startWorkbenchServer({
+        workspaceRoot: projectA,
+        homeDir: fakeHome,
+        projectRegistryFilePath: join(fakeHome, '.harnevo', 'projects.json'),
+        permissionMode: 'full-auto',
+        pickDirectory: async () => ({ status: 'selected', path: projectB }),
+        recipeOptions: {
+          model: {
+            baseUrl: FAKE_BASE_URL,
+            apiKey: FAKE_KEY,
+            modelId: FAKE_MODEL,
+            reasoningEffort: 'high',
+            fetch: transport,
+          },
+        },
+      })
+      servers.push(server)
+
+      // 1. 在项目 A（full-auto）下跑一轮，生成 A 专属会话与轨迹
+      const stateA = await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)
+      expect(stateA.permissionMode).toBe('full-auto')
+      const sessA = (await fetchJson<{ sessions: SessionSummary[] }>(`${server.url}/api/sessions`)).sessions[0]!
+      const runA = await fetch(`${server.url}/api/sessions/${sessA.id}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+        body: JSON.stringify({ input: 'read-a' }),
+      })
+      expect(runA.status).toBe(202)
+      await waitForIdle(server)
+
+      // 2. 禁止切换到高危系统根目录 `/`（403）
+      const badSwitch = await fetch(`${server.url}/api/projects/switch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+        body: JSON.stringify({ path: '/' }),
+      })
+      expect(badSwitch.status).toBe(403)
+
+      // 3. 原生目录选择接口与内置目录浏览接口可用
+      const picked = await fetch(`${server.url}/api/projects/pick`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+        body: '{}',
+      })
+      expect(picked.status).toBe(200)
+      const pickedJson = (await picked.json()) as { status: string; path?: string }
+      expect(pickedJson.path).toBe(projectB)
+
+      const browsed = await fetch(`${server.url}/api/fs/browse?path=${encodeURIComponent(projectB)}`)
+      expect(browsed.status).toBe(200)
+
+      // 4. 切换到项目 B：权限必须强制回落为 ask，且 A 的会话与轨迹绝不泄漏到 B
+      const switchToB = await fetch(`${server.url}/api/projects/switch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+        body: JSON.stringify({ path: projectB }),
+      })
+      expect(switchToB.status).toBe(200)
+      const switchedBody = (await switchToB.json()) as {
+        project: { id: string }
+        state: WorkbenchStateSnapshot
+      }
+      expect(switchedBody.state.permissionMode).toBe('ask')
+      expect(switchedBody.state.projectStorageMode).toBe('isolated')
+
+      const sessionsInB = (await fetchJson<{ sessions: SessionSummary[] }>(`${server.url}/api/sessions`)).sessions
+      expect(sessionsInB.some(s => s.id === sessA.id)).toBe(false)
+      const tracesInB = (await fetchJson<{ traces: unknown[] }>(`${server.url}/api/traces`)).traces
+      expect(tracesInB).toHaveLength(0)
+
+      // 在项目 B 中能正常读取 only-in-b.txt
+      const sessB = sessionsInB[0]!
+      const runB = await fetch(`${server.url}/api/sessions/${sessB.id}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+        body: JSON.stringify({ input: 'read-b' }),
+      })
+      expect(runB.status).toBe(202)
+      await waitForIdle(server)
+      const detailB = await fetchJson<SessionDetail>(`${server.url}/api/sessions/${sessB.id}`)
+      expect(detailB.turns[0]?.output).toContain('HELLO_FROM_PROJECT_B')
+
+      // 5. 不能移除当前活跃项目（409），但切回项目 A 后可以移除项目 B 的注册记录，且项目 A 的历史会话完好恢复
+      const delActive = await fetch(`${server.url}/api/projects/${switchedBody.project.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Harnevo-Token': server.sessionToken },
+      })
+      expect(delActive.status).toBe(409)
+
+      const switchBackA = await fetch(`${server.url}/api/projects/switch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+        body: JSON.stringify({ path: projectA }),
+      })
+      expect(switchBackA.status).toBe(200)
+      const sessionsBackA = (await fetchJson<{ sessions: SessionSummary[] }>(`${server.url}/api/sessions`)).sessions
+      expect(sessionsBackA.some(s => s.id === sessA.id)).toBe(true)
+
+      const delB = await fetch(`${server.url}/api/projects/${switchedBody.project.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Harnevo-Token': server.sessionToken },
+      })
+      expect(delB.status).toBe(200)
+    } finally {
+      await rm(projectA, { recursive: true, force: true })
+      await rm(projectB, { recursive: true, force: true })
+      await rm(fakeHome, { recursive: true, force: true })
+    }
+  })
 })

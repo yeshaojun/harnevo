@@ -114,6 +114,27 @@ describe('cli/args', () => {
       permissionMode: 'ask',
       prompt: 'hello world',
     })
+    expect(parseCliArgs(['-C', '/tmp/proj-a', '--no-open'])).toEqual({
+      mode: 'web',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      workspace: '/tmp/proj-a',
+      open: false,
+    })
+    expect(parseCliArgs(['chat', '--workspace=/tmp/proj-b', '--resume'])).toEqual({
+      mode: 'repl',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      workspace: '/tmp/proj-b',
+      resume: 'latest',
+    })
+    expect(parseCliArgs(['run', '-C', '/tmp/proj-c', 'check', 'status'])).toEqual({
+      mode: 'run',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      workspace: '/tmp/proj-c',
+      prompt: 'check status',
+    })
     expect(parseCliArgs(['--help'])).toEqual({ mode: 'help' })
     expect(parseCliArgs(['run', '   ']).mode).toBe('error')
     expect(parseCliArgs(['web', '--port', '99999']).mode).toBe('error')

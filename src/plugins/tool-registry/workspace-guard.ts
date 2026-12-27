@@ -19,6 +19,9 @@ const HARD_BLOCKED_SEGMENTS = new Set(['node_modules', 'runs', 'logs', 'work', '
 const HARD_BLOCKED_HIDDEN_PATTERN =
   /^\.(?:env(?:\.|$)|npmrc$|pypirc$|netrc$|yarnrc\.yml$|aws$|ssh$|gnupg$|kube$|docker$)/i
 
+/** 公开环境变量模板文件（不含真实密钥，允许读写）；真实 `.env` / `.env.local` / `.env.production` 等继续硬拦截。 */
+const ALLOWED_ENV_TEMPLATE_FILES = new Set(['.env.example', '.env.sample', '.env.template'])
+
 /** 显式路径访问允许进入的非敏感项目治理/规则隐藏目录白名单。 */
 const ALLOWED_HIDDEN_DIRS = new Set([
   '.changes',
@@ -82,6 +85,7 @@ export function isBlockedDirectoryName(segment: string): boolean {
  */
 function isPermittedPathSegment(segment: string, isLastSegment: boolean): boolean {
   if (HARD_BLOCKED_SEGMENTS.has(segment)) return false
+  if (isLastSegment && ALLOWED_ENV_TEMPLATE_FILES.has(segment.toLowerCase())) return true
   if (HARD_BLOCKED_HIDDEN_PATTERN.test(segment)) return false
   if (!segment.startsWith('.')) return true
   if (ALLOWED_HIDDEN_DIRS.has(segment)) return true

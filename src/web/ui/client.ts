@@ -46,6 +46,10 @@ export const workbenchClientScript = `(function () {
     compareCandidateId: null,
     evalComparison: null,
     compareStatusFilter: 'all',
+    projects: [],
+    projectModalOpen: false,
+    browserOpen: false,
+    browserData: null,
   };
 
   const els = {
@@ -54,6 +58,18 @@ export const workbenchClientScript = `(function () {
     inspector: document.getElementById('inspector'),
     resizer: document.getElementById('resizer'),
     workspaceBadge: document.getElementById('workspace-badge'),
+    projectModal: document.getElementById('project-modal'),
+    projectModalCloseBtn: document.getElementById('project-modal-close-btn'),
+    projectPathInput: document.getElementById('project-path-input'),
+    projectOpenBtn: document.getElementById('project-open-btn'),
+    projectPickBtn: document.getElementById('project-pick-btn'),
+    projectBrowseToggleBtn: document.getElementById('project-browse-toggle-btn'),
+    projectBrowser: document.getElementById('project-browser'),
+    browserUpBtn: document.getElementById('browser-up-btn'),
+    browserCurrentPath: document.getElementById('browser-current-path'),
+    browserSelectCurrentBtn: document.getElementById('browser-select-current-btn'),
+    browserEntryList: document.getElementById('browser-entry-list'),
+    projectList: document.getElementById('project-list'),
     permissionSelect: document.getElementById('permission-select'),
     grantsClearBtn: document.getElementById('grants-clear-btn'),
     statusDot: document.getElementById('status-dot'),
@@ -264,8 +280,17 @@ export const workbenchClientScript = `(function () {
     if (els.navEvalCount && typeof info.evalCount === 'number') {
       els.navEvalCount.textContent = String(info.evalCount);
     }
-    els.workspaceBadge.textContent = info.workspaceName;
-    els.workspaceBadge.title = info.workspaceRoot;
+    const branchLabel = info.gitBranch ? ' (' + info.gitBranch + ')' : '';
+    els.workspaceBadge.textContent = info.workspaceName + branchLabel + ' ▾';
+    els.workspaceBadge.title =
+      '当前项目: ' + info.workspaceRoot +
+      (info.projectStorageMode ? ' · 存储: ' + (info.projectStorageMode === 'isolated' ? '全局隔离 (~/.harnevo/projects)' : '项目本地 runs/') : '') +
+      '（点击切换项目）';
+    els.workspaceBadge.disabled = Boolean(info.activeRun);
+    document.title = 'Harnevo · ' + info.workspaceName;
+    if (els.projectPickBtn) {
+      els.projectPickBtn.style.display = info.nativePickerSupported === false ? 'none' : 'inline-flex';
+    }
 
     const perm = info.permissionMode || (info.mode === 'coding' ? 'full-auto' : 'ask');
     if (els.permissionSelect) {
@@ -1055,6 +1080,23 @@ export const workbenchClientScript = `(function () {
       return;
     }
 
+    if (ev.type === 'project_switched') {
+      state.info = ev.state;
+      state.sessions = [];
+      state.sessionCache.clear();
+      state.currentSessionId = null;
+      state.traces = [];
+      state.traceCache.clear();
+      state.selectedRoundId = null;
+      state.evalDetailCache.clear();
+      state.evalComparison = null;
+      closeProjectModal();
+      reloadActiveProjectData().then(() => {
+        showToast('已切换项目：' + (ev.project && ev.project.name ? ev.project.name : ev.state.workspaceName) + '（权限已安全回落为 ask）');
+      }).catch(() => {});
+      return;
+    }
+
     if (ev.type === 'permission_changed') {
       state.info.mode = ev.mode;
       state.info.permissionMode = ev.permissionMode;
@@ -1203,6 +1245,192 @@ export const workbenchClientScript = `(function () {
     if (!silent) scrollChatToBottom();
   }
 
+  async function reloadActiveProjectData() {
+    const [info, sessRes, traceRes] = await Promise.all([
+      apiFetch('/api/state'),
+      apiFetch('/api/sessions'),
+      apiFetch('/api/traces'),
+    ]);
+    state.info = info;
+    state.sessions = sessRes.sessions || [];
+    state.traces = traceRes.traces || [];
+    if (state.sessions.length > 0) {
+      await selectSession(state.sessions[0].id);
+    } else {
+      state.currentSessionId = null;
+    }
+    renderTopbar();
+    renderSidebar();
+    renderChat();
+    renderInspector();
+    if (state.mainView === 'eval') {
+      loadEvalRuns(true).catch(() => {});
+    }
+  }
+
+  function renderProjectList() {
+    if (!els.projectList) return;
+    const list = state.projects || [];
+    if (list.length === 0) {
+      els.projectList.innerHTML = '<div style="padding:16px;text-align:center;color:var(--text-muted);font-size:12.5px;">暂无已登记项目，请在上方输入路径或选择目录打开。</div>';
+      return;
+    }
+    els.projectList.innerHTML = list.map((p) => {
+      const badges = [];
+      if (p.active) badges.push('<span class="badge badge-ok">当前项目</span>');
+      if (p.gitBranch) badges.push('<span class="badge badge-neutral">git:' + escapeHtml(p.gitBranch) + '</span>');
+      else if (p.isGitRepo) badges.push('<span class="badge badge-neutral">git</span>');
+      badges.push('<span class="badge badge-neutral">' + (p.storageMode === 'isolated' ? '隔离存储' : '本地 runs') + '</span>');
+      if (!p.exists) badges.push('<span class="badge badge-error">目录不存在</span>');
+
+      const switchBtn = p.active
+        ? ''
+        : '<button type="button" class="btn-project-primary" style="height:28px;padding:0 10px;font-size:12px;" data-switch-project-path="' + escapeHtml(p.path) + '"' + (!p.exists ? ' disabled' : '') + '>切换</button>';
+      const removeBtn = p.active
+        ? ''
+        : '<button type="button" class="icon-btn" style="height:28px;padding:0 8px;font-size:12px;" data-remove-project-id="' + escapeHtml(p.id) + '" title="仅从列表移除，不删除磁盘文件">移除</button>';
+
+      return (
+        '<div class="project-item' + (p.active ? ' active' : '') + '">' +
+          '<div class="project-item-main">' +
+            '<div class="project-item-top"><span class="project-item-name">' + escapeHtml(p.name) + '</span>' + badges.join('') + '</div>' +
+            '<div class="project-item-path" title="' + escapeHtml(p.path) + '">' + escapeHtml(p.path) + '</div>' +
+          '</div>' +
+          '<div class="project-item-actions">' + switchBtn + removeBtn + '</div>' +
+        '</div>'
+      );
+    }).join('');
+  }
+
+  function renderDirectoryBrowser() {
+    if (!els.projectBrowser) return;
+    els.projectBrowser.style.display = state.browserOpen ? 'flex' : 'none';
+    if (!state.browserOpen) return;
+    const data = state.browserData;
+    if (!data) {
+      els.browserCurrentPath.textContent = '加载中…';
+      els.browserEntryList.innerHTML = '';
+      return;
+    }
+    els.browserCurrentPath.textContent = data.currentPath;
+    els.browserCurrentPath.title = data.currentPath;
+    els.browserUpBtn.disabled = !data.parentPath;
+    els.browserSelectCurrentBtn.disabled = !data.canSelectCurrent;
+    const items = data.entries || [];
+    els.browserEntryList.innerHTML = items.length > 0
+      ? items.map((entry) => (
+          '<button type="button" class="browser-item" data-browse-dir="' + escapeHtml(entry.path) + '">' +
+            '<span>📁 ' + escapeHtml(entry.name) + '</span>' +
+            (entry.isGitRepo ? '<span class="badge badge-neutral">git</span>' : '') +
+          '</button>'
+        )).join('')
+      : '<div style="padding:10px;color:var(--text-muted);font-size:12px;">当前目录下无子文件夹</div>';
+  }
+
+  async function loadDirBrowser(targetPath) {
+    try {
+      const qs = targetPath ? '?path=' + encodeURIComponent(targetPath) : '';
+      state.browserData = await apiFetch('/api/fs/browse' + qs);
+      if (els.projectPathInput && state.browserData && state.browserData.currentPath) {
+        els.projectPathInput.value = state.browserData.currentPath;
+      }
+      renderDirectoryBrowser();
+    } catch (err) {
+      showToast(err.message || '浏览目录失败');
+    }
+  }
+
+  async function openProjectModal() {
+    if (state.info && state.info.activeRun) {
+      showToast('任务运行中，暂不可切换项目');
+      return;
+    }
+    state.projectModalOpen = true;
+    if (els.projectModal) els.projectModal.style.display = 'flex';
+    if (els.projectPathInput && state.info) {
+      els.projectPathInput.value = state.info.workspaceRoot || '';
+    }
+    try {
+      const res = await apiFetch('/api/projects');
+      state.projects = res.projects || [];
+      renderProjectList();
+    } catch (err) {
+      showToast(err.message || '加载项目列表失败');
+    }
+  }
+
+  function closeProjectModal() {
+    state.projectModalOpen = false;
+    state.browserOpen = false;
+    if (els.projectModal) els.projectModal.style.display = 'none';
+    if (els.projectBrowser) els.projectBrowser.style.display = 'none';
+  }
+
+  async function switchToProject(targetPath) {
+    const clean = String(targetPath || '').trim();
+    if (!clean) {
+      showToast('请输入目标项目目录路径');
+      return;
+    }
+    try {
+      if (els.projectOpenBtn) els.projectOpenBtn.disabled = true;
+      const res = await apiFetch('/api/projects/switch', {
+        method: 'POST',
+        body: JSON.stringify({ path: clean }),
+      });
+      state.projects = res.projects || [];
+      state.info = res.state;
+      state.sessions = [];
+      state.sessionCache.clear();
+      state.currentSessionId = null;
+      state.traces = [];
+      state.traceCache.clear();
+      state.selectedRoundId = null;
+      state.evalDetailCache.clear();
+      state.evalComparison = null;
+      closeProjectModal();
+      await reloadActiveProjectData();
+      showToast('已切换到项目：' + res.project.name + '（权限已重置为 ask）');
+    } catch (err) {
+      showToast(err.message || '切换项目失败');
+    } finally {
+      if (els.projectOpenBtn) els.projectOpenBtn.disabled = false;
+    }
+  }
+
+  async function pickNativeProject() {
+    try {
+      if (els.projectPickBtn) els.projectPickBtn.disabled = true;
+      const res = await apiFetch('/api/projects/pick', { method: 'POST', body: '{}' });
+      if (res.status === 'selected' && res.path) {
+        if (els.projectPathInput) els.projectPathInput.value = res.path;
+        await switchToProject(res.path);
+      } else if (res.status === 'unsupported') {
+        state.browserOpen = true;
+        renderDirectoryBrowser();
+        await loadDirBrowser(state.info ? state.info.workspaceRoot : '');
+        showToast(res.message || '已打开内置目录浏览器');
+      } else if (res.status === 'error') {
+        showToast(res.message || '打开系统选择器失败');
+      }
+    } catch (err) {
+      showToast(err.message || '选择目录失败');
+    } finally {
+      if (els.projectPickBtn) els.projectPickBtn.disabled = false;
+    }
+  }
+
+  async function removeProjectEntry(projectId) {
+    try {
+      const res = await apiFetch('/api/projects/' + encodeURIComponent(projectId), { method: 'DELETE' });
+      state.projects = res.projects || [];
+      renderProjectList();
+      showToast('已从项目列表移除（磁盘文件未受影响）');
+    } catch (err) {
+      showToast(err.message || '移除项目失败');
+    }
+  }
+
   function autoResizeInput() {
     els.composerInput.style.height = 'auto';
     els.composerInput.style.height = Math.min(180, Math.max(44, els.composerInput.scrollHeight)) + 'px';
@@ -1210,6 +1438,54 @@ export const workbenchClientScript = `(function () {
 
   function bindEvents() {
     els.newSessionBtn.addEventListener('click', createNewSession);
+
+    if (els.workspaceBadge) {
+      els.workspaceBadge.addEventListener('click', openProjectModal);
+    }
+    if (els.projectModalCloseBtn) {
+      els.projectModalCloseBtn.addEventListener('click', closeProjectModal);
+    }
+    if (els.projectOpenBtn) {
+      els.projectOpenBtn.addEventListener('click', () => {
+        switchToProject(els.projectPathInput ? els.projectPathInput.value : '');
+      });
+    }
+    if (els.projectPathInput) {
+      els.projectPathInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          switchToProject(els.projectPathInput.value);
+        } else if (e.key === 'Escape') {
+          closeProjectModal();
+        }
+      });
+    }
+    if (els.projectPickBtn) {
+      els.projectPickBtn.addEventListener('click', pickNativeProject);
+    }
+    if (els.projectBrowseToggleBtn) {
+      els.projectBrowseToggleBtn.addEventListener('click', () => {
+        state.browserOpen = !state.browserOpen;
+        renderDirectoryBrowser();
+        if (state.browserOpen) {
+          loadDirBrowser((els.projectPathInput && els.projectPathInput.value) || (state.info && state.info.workspaceRoot) || '');
+        }
+      });
+    }
+    if (els.browserUpBtn) {
+      els.browserUpBtn.addEventListener('click', () => {
+        if (state.browserData && state.browserData.parentPath) {
+          loadDirBrowser(state.browserData.parentPath);
+        }
+      });
+    }
+    if (els.browserSelectCurrentBtn) {
+      els.browserSelectCurrentBtn.addEventListener('click', () => {
+        if (state.browserData && state.browserData.currentPath) {
+          switchToProject(state.browserData.currentPath);
+        }
+      });
+    }
 
     if (els.permissionSelect) {
       els.permissionSelect.addEventListener('change', (e) => {
@@ -1318,6 +1594,33 @@ export const workbenchClientScript = `(function () {
     document.addEventListener('click', async (e) => {
       const target = e.target instanceof Element ? e.target : null;
       if (!target) return;
+
+      const closeModalEl = target.closest('[data-close-project-modal]');
+      if (closeModalEl) {
+        closeProjectModal();
+        return;
+      }
+
+      const switchProjEl = target.closest('[data-switch-project-path]');
+      if (switchProjEl) {
+        const p = switchProjEl.getAttribute('data-switch-project-path');
+        if (p) await switchToProject(p);
+        return;
+      }
+
+      const removeProjEl = target.closest('[data-remove-project-id]');
+      if (removeProjEl) {
+        const pid = removeProjEl.getAttribute('data-remove-project-id');
+        if (pid) await removeProjectEntry(pid);
+        return;
+      }
+
+      const browseDirEl = target.closest('[data-browse-dir]');
+      if (browseDirEl) {
+        const dirPath = browseDirEl.getAttribute('data-browse-dir');
+        if (dirPath) await loadDirBrowser(dirPath);
+        return;
+      }
 
       const delSessionBtn = target.closest('[data-delete-session]');
       if (delSessionBtn) {

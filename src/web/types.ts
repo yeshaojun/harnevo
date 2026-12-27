@@ -8,6 +8,7 @@
 import type { LoopBudget, LoopTraceRecord, ModelUsage, StopReason, ThinkingMode } from '../kernel/index.js'
 import type { ContextSnapshotStats, ContextStrategy } from '../plugins/context-managed/index.js'
 import type { ApprovalDecision, ApprovalRequest, PermissionMode } from '../plugins/permission/index.js'
+import type { NativeDirectoryPickResult, ProjectInfo } from '../plugins/project-registry/index.js'
 import type { SkillSummary } from '../plugins/skills/index.js'
 import type { SessionForkOrigin, TurnRecoveryInfo } from '../plugins/state-store/index.js'
 import type { HarnessMode, UnifiedRecipeOptions, UnifiedRuntime } from '../recipes/unified/index.js'
@@ -180,6 +181,14 @@ export interface WorkbenchStateSnapshot {
   readonly workspaceName: string
   /** 工作区绝对路径（仅用于本机开发者识别当前启动目录）。 */
   readonly workspaceRoot: string
+  /** 当前活跃项目稳定 ID（由真实路径哈希派生）。 */
+  readonly projectId?: string
+  /** 当前活跃项目的数据存储模式（local 兼容本地 runs/，isolated 隔离在 ~/.harnevo/projects/）。 */
+  readonly projectStorageMode?: 'local' | 'isolated'
+  /** 当前活跃项目的 Git 分支名（非 Git 仓库时省略）。 */
+  readonly gitBranch?: string
+  /** 本机操作系统是否支持原生文件夹选择弹窗（macOS 为 true）。 */
+  readonly nativePickerSupported?: boolean
   /** 轨迹目录相对说明。 */
   readonly runsDirectoryName: string
   /** 运行时是否已就绪；配置缺失时为 false 并给出可操作提示。 */
@@ -278,6 +287,13 @@ export type WorkbenchStreamEvent =
       readonly turnId: string
       readonly delta: string
     }
+  | {
+      readonly id: number
+      readonly type: 'project_switched'
+      readonly at: string
+      readonly project: ProjectInfo
+      readonly state: WorkbenchStateSnapshot
+    }
 
 /** 启动本地 Web 工作台服务的配置选项。 */
 export interface WorkbenchServerOptions {
@@ -289,8 +305,14 @@ export interface WorkbenchServerOptions {
   readonly contextStrategy?: ContextStrategy
   /** 绑定的工作区根目录，默认 process.cwd()。 */
   readonly workspaceRoot?: string
-  /** 轨迹存储目录，默认 <workspaceRoot>/runs。 */
+  /** 轨迹存储目录，默认自动按项目解析（已有本地 runs/ 沿用，否则隔离存 ~/.harnevo/projects/）。 */
   readonly runsDirectory?: string
+  /** 可覆盖项目注册表文件路径（默认 ~/.harnevo/projects.json，用于隔离测试）。 */
+  readonly projectRegistryFilePath?: string
+  /** 可覆盖用户家目录（用于隔离测试）。 */
+  readonly homeDir?: string
+  /** 可注入原生文件夹选择实现（用于隔离测试）。 */
+  readonly pickDirectory?: (initialPath?: string) => Promise<NativeDirectoryPickResult>
   /** 监听地址，默认强制 127.0.0.1（不向外部网络暴露）。 */
   readonly host?: string
   /** 监听端口，默认 0（自动分配空闲端口）。 */

@@ -18,12 +18,16 @@ import type {
   ManagedContextOptions,
 } from './types.js'
 
-const DEFAULT_MAX_BYTES = 128 * 1024
-const DEFAULT_L1_TRIGGER_BYTES = 48 * 1024
+// 面向现代百万（1M）上下文窗口的默认阶梯水位（平时不提前改写历史前缀，最大化吃满 90%+ KV Prompt Cache）：
+// - L1：1 MiB（~250K–300K tokens）触发粘性批处理微压缩
+// - L2：2 MiB（~550K–650K tokens）触发粘性语义摘要
+// - Max：3.5 MiB（~900K–1M tokens，略低于适配器 4 MiB 请求体上限）
+const DEFAULT_MAX_BYTES = 3_584 * 1024
+const DEFAULT_L1_TRIGGER_BYTES = 1_024 * 1024
 const DEFAULT_L1_KEEP_RECENT_NOISE_TURNS = 2
 const DEFAULT_L1_KEEP_RECENT_TOOL_TURNS = 4
 const DEFAULT_L1_MIN_FOLD_BYTES = 600
-const DEFAULT_L2_TRIGGER_BYTES = 72 * 1024
+const DEFAULT_L2_TRIGGER_BYTES = 2_048 * 1024
 const DEFAULT_L2_KEEP_RECENT_UNITS = 2
 const DEFAULT_SUMMARY_TIMEOUT_MS = 15_000
 const MAX_STUB_PREVIEW_CHARS = 120

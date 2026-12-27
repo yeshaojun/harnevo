@@ -64,20 +64,23 @@ import { defaultBudget as readonlyDefaultBudget, loadConfig } from '../read-only
 /** 历史双模式兼容类型：read-only 对应只读权限，coding 对应读写/执行权限集合。 */
 export type HarnessMode = 'read-only' | 'coding'
 
-/** 编码/全自动模式默认预算。 */
+/** 编码/全自动模式默认预算（按百万上下文 + 缓存等效折算尺度设定，从容覆盖长程多文件开发与验证）。 */
 export const codingDefaultBudget: LoopBudget = {
   ...readonlyDefaultBudget,
-  maxSteps: 20,
-  maxDurationMs: 240_000,
-  toolTimeoutMs: 30_000,
-  maxTotalTokens: 240_000,
+  maxSteps: 48,
+  maxDurationMs: 600_000,
+  modelTimeoutMs: 120_000,
+  toolTimeoutMs: 60_000,
+  maxOutputTokens: 16_384,
+  maxTotalTokens: 1_000_000,
+  maxToolOutputBytes: 32_768,
 }
 
-/** 交互审批模式（ask / auto-edit）默认预算：为人工阅读与确认预留更宽裕的单步等待窗口。 */
+/** 交互审批模式（ask / auto-edit）默认预算：为人工阅读与确认预留更宽裕的等待窗口。 */
 export const interactiveApprovalDefaultBudget: LoopBudget = {
   ...codingDefaultBudget,
-  maxDurationMs: 300_000,
-  toolTimeoutMs: 60_000,
+  maxDurationMs: 900_000,
+  toolTimeoutMs: 90_000,
 }
 
 /** 根据权限模式返回对应的默认预算基线。 */
@@ -110,6 +113,10 @@ export interface UnifiedRecipeOptions {
   resilience?: false | ModelResilienceOptions
   /** 上下文超长（400/413）时是否允许自动触发 1 次强制压缩重试，默认 true。 */
   reactiveCompaction?: boolean
+  /** 单步响应被截断（finishReason=length）时是否允许自动注入拆分提醒并提档输出上限重试 1 次，默认 true。 */
+  recoverOnTruncation?: boolean
+  /** 预算判定时 Prompt Cache 命中 Token 的等效计费折算权重（默认 0.1，即缓存读取按 10% 计入预算；传 1 可退回名义全额口径）。 */
+  cacheTokenBudgetWeight?: number
   /** Doom Loop 三阶梯守卫配置；传 false 可显式关闭用于对照实验。 */
   doomLoop?: false | DoomLoopOptions
   /** 大工具输出头尾保留与 Artifact 卸载配置；传 false 可显式关闭用于对照实验。 */
@@ -124,6 +131,8 @@ export interface UnifiedRecipeOptions {
   onTextDelta?: (delta: string) => void
   /** 工作区根目录，默认当前目录。 */
   workspaceRoot?: string
+  /** 可选跨项目模型配置回退目录（当切换至外部无 `.env` 的业务项目时复用模型配置）。 */
+  fallbackConfigRoots?: readonly string[]
   /** JSONL 保存目录，默认工作区 runs。 */
   runsDirectory?: string
   /** 显式连接配置；省略时读取工作区 .env，进程环境覆盖文件。 */
@@ -217,10 +226,14 @@ export async function createUnifiedRuntime(options: UnifiedRecipeOptions = {}): 
   const contextStrategy: ContextStrategy = options.contextStrategy ?? 'managed'
   const gracefulWrapUp = options.gracefulWrapUp ?? true
   const reactiveCompaction = options.reactiveCompaction ?? true
+  const recoverOnTruncation = options.recoverOnTruncation ?? true
+  const cacheTokenBudgetWeight = options.cacheTokenBudgetWeight ?? 0.1
 
   const loadedConfig = options.model
     ? { model: options.model, thinking: options.thinking, budget: defaultBudgetForPermission(initialPermissionMode) }
-    : await loadConfig(workspaceRoot)
+    : await loadConfig(workspaceRoot, {
+        ...(options.fallbackConfigRoots?.length ? { fallbackRoots: options.fallbackConfigRoots } : {}),
+      })
 
   // Why: 真实运行默认扫描项目级 + 本机用户级 Skills；注入测试 model 替身时默认仅扫描 workspaceRoot 隔离宿主机环境。
   const discoveredSkills: readonly ResolvedSkill[] =
@@ -429,6 +442,8 @@ export async function createUnifiedRuntime(options: UnifiedRecipeOptions = {}): 
       budget: currentBudget,
       gracefulWrapUp,
       reactiveCompaction,
+      recoverOnTruncation,
+      cacheTokenBudgetWeight,
       ...(loopHooks.length > 0 ? { hooks: loopHooks } : {}),
       ...(options.onTextDelta ? { onTextDelta: (delta: string) => options.onTextDelta?.(redactText(delta)) } : {}),
       signal: controller.signal,

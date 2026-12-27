@@ -56,9 +56,9 @@ export type ContextSummarizer = (
 
 /** `ManagedContext` 服务构造配置旋钮。 */
 export interface ManagedContextOptions {
-  /** 完整入模消息 JSON 的 UTF-8 硬上限，默认 128 KiB。 */
+  /** 完整入模消息 JSON 的 UTF-8 硬上限，默认 3.5 MiB（适配百万上下文窗口）。 */
   readonly maxBytes?: number
-  /** 启动 L1 微压缩的上下文字节阈值，默认 24 KiB。 */
+  /** 启动 L1 微压缩的上下文字节阈值，默认 1 MiB（避免在短任务中过早折叠击穿 KV Cache）。 */
   readonly l1TriggerBytes?: number
   /** L1 保留最近多少组噪声探索/命令工具（grep/bash/list_dir/glob）的完整原文，默认 2。 */
   readonly l1KeepRecentNoiseTurns?: number
@@ -66,7 +66,7 @@ export interface ManagedContextOptions {
   readonly l1KeepRecentToolTurns?: number
   /** L1 仅折叠字节数不小于该阈值的旧 tool_result，默认 600 字节。 */
   readonly l1MinFoldBytes?: number
-  /** L1 后仍超过该字节阈值时启动 L2 语义摘要/滑窗压缩，默认 48 KiB。 */
+  /** L1 后仍超过该字节阈值时启动 L2 语义摘要/滑窗压缩，默认 2 MiB。 */
   readonly l2TriggerBytes?: number
   /** L2 压缩时尾部保留的最近语义单元数（同时始终保留当前轮原始 user 提问锚点），默认 2。 */
   readonly l2KeepRecentUnits?: number

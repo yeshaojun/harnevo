@@ -20,6 +20,7 @@ export type ParsedCliCommand =
       harnessMode: HarnessMode
       permissionMode: PermissionMode
       contextStrategy?: ContextStrategy
+      workspace?: string
       port?: number
       open: boolean
     }
@@ -28,6 +29,7 @@ export type ParsedCliCommand =
       harnessMode: HarnessMode
       permissionMode: PermissionMode
       contextStrategy?: ContextStrategy
+      workspace?: string
       resume?: string
     }
   | {
@@ -35,6 +37,7 @@ export type ParsedCliCommand =
       harnessMode: HarnessMode
       permissionMode: PermissionMode
       contextStrategy?: ContextStrategy
+      workspace?: string
       prompt: string
     }
   | { mode: 'help' }
@@ -54,10 +57,10 @@ export function formatCliUsage(): string {
     'Harnevo CLI · 统一本地工作台与终端交互入口',
     '',
     '用法:',
-    '  harnevo [选项]                          启动本地网页工作台并自动打开浏览器（默认 ask，可在网页实时切换权限）',
-    '  harnevo web [选项]                      同上，支持 --port/-p <端口>、--no-open、--permission/-P <权限>',
-    '  harnevo chat [--permission <权限>] [--resume [id|latest]]  进入终端交互式 REPL（支持续聊、/sessions、/permission 与审批）',
-    '  harnevo run [--permission <权限>] "<prompt>"  在终端执行单次问答并退出（非交互，需审批操作默认安全拒绝）',
+    '  harnevo [选项]                          启动本地网页工作台并自动打开浏览器（默认 ask，支持顶栏切换项目与权限）',
+    '  harnevo web [选项]                      同上，支持 --workspace/-C <目录>、--port/-p <端口>、--no-open、--permission/-P',
+    '  harnevo chat [--workspace/-C <目录>] [--permission <权限>] [--resume [id|latest]]  进入终端交互式 REPL',
+    '  harnevo run [--workspace/-C <目录>] [--permission <权限>] "<prompt>"  在终端执行单次问答并退出',
     '  harnevo --help                          显示此帮助信息',
     '',
     '权限模式 (--permission / -P，向下兼容 --mode / -m):',
@@ -77,11 +80,27 @@ function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
   let open = true
   let permissionMode: PermissionMode = 'ask'
   let contextStrategy: ContextStrategy | undefined
+  let workspace: string | undefined
 
   for (let i = 0; i < flagArgs.length; i++) {
     const arg = flagArgs[i]!
     if (arg === '--no-open') {
       open = false
+      continue
+    }
+    if (arg === '--workspace' || arg === '-C') {
+      const next = flagArgs[i + 1]
+      if (!next || !next.trim()) {
+        return { mode: 'error', message: `参数 ${arg} 需要提供项目目录路径。` }
+      }
+      workspace = next.trim()
+      i += 1
+      continue
+    }
+    if (arg.startsWith('--workspace=')) {
+      const raw = arg.slice('--workspace='.length).trim()
+      if (!raw) return { mode: 'error', message: '参数 --workspace 需要提供项目目录路径。' }
+      workspace = raw
       continue
     }
     if (arg === '--context') {
@@ -160,25 +179,41 @@ function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
     harnessMode: toLegacyHarnessMode(permissionMode),
     permissionMode,
     ...(contextStrategy ? { contextStrategy } : {}),
+    ...(workspace ? { workspace } : {}),
     ...(port !== undefined ? { port } : {}),
     open,
   }
 }
 
-/** 提取 `chat`/`run` 前置的 `--permission` / `--mode` / `--context` 选项，返回剩余位置参数。 */
+/** 提取 `chat`/`run` 前置的 `--workspace` / `--permission` / `--mode` / `--context` 选项，返回剩余位置参数。 */
 function extractLeadingPermission(
   args: readonly string[],
   allowResume = false,
 ):
-  | { ok: true; permissionMode: PermissionMode; contextStrategy?: ContextStrategy; resume?: string; rest: string[] }
+  | { ok: true; permissionMode: PermissionMode; contextStrategy?: ContextStrategy; workspace?: string; resume?: string; rest: string[] }
   | { ok: false; message: string } {
   let permissionMode: PermissionMode = 'ask'
   let contextStrategy: ContextStrategy | undefined
+  let workspace: string | undefined
   let resume: string | undefined
   const rest: string[] = []
   let i = 0
   while (i < args.length) {
     const arg = args[i]!
+    if (arg === '--workspace' || arg === '-C') {
+      const next = args[i + 1]
+      if (!next || !next.trim()) return { ok: false, message: `参数 ${arg} 需要提供项目目录路径。` }
+      workspace = next.trim()
+      i += 2
+      continue
+    }
+    if (arg.startsWith('--workspace=')) {
+      const val = arg.slice('--workspace='.length).trim()
+      if (!val) return { ok: false, message: '参数 --workspace 需要提供项目目录路径。' }
+      workspace = val
+      i += 1
+      continue
+    }
     if (allowResume && (arg === '--resume' || arg === '-r')) {
       const next = args[i + 1]
       if (next && !next.startsWith('-')) {
@@ -236,6 +271,7 @@ function extractLeadingPermission(
     ok: true,
     permissionMode,
     ...(contextStrategy ? { contextStrategy } : {}),
+    ...(workspace ? { workspace } : {}),
     ...(resume ? { resume } : {}),
     rest,
   }
@@ -278,6 +314,7 @@ export function parseCliArgs(rawArgs: readonly string[]): ParsedCliCommand {
       harnessMode: toLegacyHarnessMode(extracted.permissionMode),
       permissionMode: extracted.permissionMode,
       ...(extracted.contextStrategy ? { contextStrategy: extracted.contextStrategy } : {}),
+      ...(extracted.workspace ? { workspace: extracted.workspace } : {}),
       ...(extracted.resume ? { resume: extracted.resume } : {}),
     }
   }
@@ -294,6 +331,7 @@ export function parseCliArgs(rawArgs: readonly string[]): ParsedCliCommand {
       harnessMode: toLegacyHarnessMode(extracted.permissionMode),
       permissionMode: extracted.permissionMode,
       ...(extracted.contextStrategy ? { contextStrategy: extracted.contextStrategy } : {}),
+      ...(extracted.workspace ? { workspace: extracted.workspace } : {}),
       prompt,
     }
   }
