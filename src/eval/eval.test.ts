@@ -644,8 +644,8 @@ describe('eval · end-to-end suite runner, version comparison & web disk store',
     expect(md).toContain('task-regress')
   })
 
-  it('verifies all 17 built-in seed tasks pass their referenceSolution in isolated sandboxes', async () => {
-    expect(ALL_SEED_TASKS).toHaveLength(17)
+  it('verifies all 19 built-in seed tasks pass their referenceSolution in isolated sandboxes', async () => {
+    expect(ALL_SEED_TASKS).toHaveLength(19)
     const repoFixtures = resolveDefaultFixturesRoot(process.cwd())
     const seenIds = new Set<string>()
 

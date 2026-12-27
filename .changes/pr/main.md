@@ -1,23 +1,72 @@
 ## Why
 
-补齐 Harnevo 从原型到可用工程级 Agent Harness 的五大关键短板：缺乏量化评测与对比视图、双模式割裂缺少细粒度权限审批、长链路任务易触发 Token 超预算、大文件读写与串行阻塞/非流式体验受限，以及重启丢失多轮会话和崩溃后缺少副作用安全核查。
+实测白盒轨迹暴露出生产级 Harness 多项核心缺口：模型瞬态 429/5xx 与上下文溢出无自救、缺少 LoopHooks 与 Doom Loop 防空转、大输出纯头部截断丢尾部堆栈且无按需查阅、全链路缺少 Prompt Cache 命中统计且 L1 逐步滑窗/System Prompt 拼接击穿 KV Cache、无工具收尾可能泄漏 DSML 伪工具标记、治理目录 .changes/ 被拒且未支持 Skills 渐进式披露加载。
 
 ## What Changed
 
-- **Eval 评测体系与 Web 评测中心**：新增 `src/eval/`、`evals/fixtures/`（17 道基准题）与 Web 只读评测中心及 A/B 双版本可视化对比、Trial 轨迹回放；新增学习笔记 `08`/`09`、`docs/FRONTEND.md` 与白板演讲稿。
-- **三档统一权限治理**：新增 `src/plugins/permission/` 与 `src/recipes/unified/`，收敛为 `ask` / `auto-edit` / `full-auto` 三档权限（兼容旧别名），支持运行时热切换与审批闭环。
-- **完整分级上下文管理**：新增 `src/plugins/context-managed/`（工具感知分窗 L1 微压缩 + 黏性边界与 `user` 锚点保护 L2 摘要），在 `src/kernel/loop.ts` 增加动态步幅优雅收尾，优化 `tool-grep` 输出裁剪。
-- **文件工具加固、并发只读屏障与 SSE 流式**：升级 `read_file` / `write_file` / `edit_file` 支持大文件流式读、原子写/`append` 与多段原子编辑；`loop.ts` 支持连续只读并发且以写/执行为天然屏障；`model-openai-chat` 打通 OpenAI SSE 流式（含 JSON 回退）到 Web 与 CLI。
-- **持久化会话与崩溃恢复**：新增 `src/plugins/state-store/`（`ctx.store`），以脱敏原子 JSON（`0o700`/`0o600`）落盘 `runs/sessions/<id>.json`；重启自动恢复最近会话并 Fail-Closed 拦截未核实副作用轮次（`409` → 人工勾选确认）；新增 Web Fork/删除、CLI `--resume [id|latest]` 及 REPL `/sessions` `/resume` `/new`。
-- **工程治理升级**：同步 Loctek 功能检查点（`CHK-001`、`record-checkpoint.mjs`、`run-commit-checks.mjs`）与 6 篇会话决策记录。
+1) 新增 model-resilience 分类退避重试与 cachedInputTokens/cacheCreationInputTokens 解析，内核支持 context_length 至多 1 次响应式压缩；2) 内核开放受控 LoopHooks 并新增 doom-loop 三阶梯（Nudge->Block->WrapUp&Stop）守卫；3) 新增 output-offload 头35%+尾65%截断与 runs/artifacts 脱敏落盘及 deferred 工具 read_artifact；4) 贯通内核/CLI(/usage)/Web(顶栏+轨迹)/Eval 全链路 Token 与缓存命中率统计；5) 冻结 System Prompt 改尾插 system-reminder、L1 改 Sticky Batch 迟滞并豁免 read_skill、拦截 DSML 伪标记泄漏并校准优雅收尾前瞻余量；6) 升级 workspace-guard 双层守卫显式放行 .changes/.cursor/.github 等治理文档（硬黑名单零松动），新增 plugins/skills 与 read_skill 工具；7) bash 超限 timeoutMs 自动钳制至 120000，编码默认预算提升至 240k tok / 20 steps。
 
 ## Files Changed
 
-详见 `.changes/intents/main/2026-12-26T16-42-00-000Z-intent.md` 及本次提交 `git diff --stat`（覆盖 `src/eval/`、`src/plugins/{permission,context-managed,state-store,model-openai-chat,tool-*}/`、`src/recipes/unified/`、`src/kernel/`、`src/web/`、`src/cli/`、`evals/fixtures/`、`docs/`、`slides/`、`.changes/`、`tools/loctek/`）。
+```
+A	.changes/session-notes/2026-12-27-skills-and-doc-allowlist.md
+A	.changes/session-notes/2026-12-27-stability-resilience-layer.md
+M	src/cli/cli.test.ts
+M	src/cli/runner.ts
+M	src/eval/compare.ts
+M	src/eval/eval.test.ts
+M	src/eval/metrics.ts
+M	src/eval/tasks/index.ts
+M	src/eval/tasks/resilience.ts
+M	src/eval/types.ts
+M	src/kernel/index.ts
+M	src/kernel/limits.ts
+M	src/kernel/loop-types.ts
+M	src/kernel/loop.test.ts
+M	src/kernel/loop.ts
+M	src/plugins/context-managed/compactor.ts
+M	src/plugins/context-managed/context-managed.test.ts
+M	src/plugins/context-managed/service.ts
+A	src/plugins/doom-loop/detector.ts
+A	src/plugins/doom-loop/doom-loop.test.ts
+A	src/plugins/doom-loop/index.ts
+A	src/plugins/doom-loop/types.ts
+M	src/plugins/model-openai-chat/index.ts
+M	src/plugins/model-openai-chat/model-openai-chat.test.ts
+A	src/plugins/model-resilience/index.ts
+A	src/plugins/model-resilience/model-resilience.test.ts
+A	src/plugins/model-resilience/retry.ts
+A	src/plugins/model-resilience/service.ts
+A	src/plugins/model-resilience/types.ts
+A	src/plugins/output-offload/artifact-store.ts
+A	src/plugins/output-offload/index.ts
+A	src/plugins/output-offload/middleware.ts
+A	src/plugins/output-offload/output-offload.test.ts
+A	src/plugins/output-offload/read-artifact-tool.ts
+A	src/plugins/output-offload/truncator.ts
+A	src/plugins/output-offload/types.ts
+A	src/plugins/skills/index.ts
+A	src/plugins/skills/loader.ts
+A	src/plugins/skills/read-skill-tool.ts
+A	src/plugins/skills/skills.test.ts
+A	src/plugins/skills/types.ts
+M	src/plugins/state-store/recovery.ts
+M	src/plugins/tool-bash/bash.ts
+M	src/plugins/tool-bash/tool-bash.test.ts
+M	src/plugins/tool-registry/workspace-guard.ts
+M	src/recipes/unified/index.ts
+M	src/recipes/unified/unified.test.ts
+M	src/web/session-manager.ts
+M	src/web/trace-store.ts
+M	src/web/types.ts
+M	src/web/ui/client.ts
+M	src/web/ui/eval-client.ts
+M	src/web/ui/html.ts
+```
 
 ## Related Issues
 
-- 无独立 Issue（关联目标 `G-01`、`G-02`）
+- TODO
 
 ## Multi-Issue Reason
 
@@ -25,39 +74,20 @@ N/A
 
 ## Behavior To Preserve
 
-- `CHK-001` 评测中心全部只读 API、防路径穿越、`versionMismatch` 判定与 Trial 轨迹回放。
-- `src/kernel/` 不依赖具体 SDK、Cordis、Web 或存储实现。
-- Web 写接口强制回环绑定、同源校验与 `X-Harnevo-Token`；未核实副作用中断轮次未经人工确认必须返回 `409`。
-- 并发只读执行不跨写/执行屏障重排，结果按模型声明顺序回传；默认权限为 `ask`。
-- 会话文件落盘前必须脱敏并剥离 `continuation`/`rawOutput`，保持原子写入与损坏文件隔离。
+TODO
 
 ## Validation
 
-- `corepack pnpm@8.15.9 typecheck`：0 错误。
-- `corepack pnpm@8.15.9 test`：21 个测试文件，110 条用例全绿。
-- `corepack pnpm@8.15.9 build`：编译成功。
-- `corepack pnpm@8.15.9 eval --verify-refs`：17 道内置基准题参考解全通过。
-- 实机重启 `http://127.0.0.1:3876` 验证 `/api/state`、`/api/sessions`、`/api/evals` 与 `runs/sessions/` 权限及落盘正常。
-- 敏感凭证扫描、Loctek 权限/个人记录/Intent 校验与 L0 提交检查全通过。
+corepack pnpm@8.15.9 typecheck 通过；corepack pnpm@8.15.9 test 25 文件 136/136 通过；corepack pnpm@8.15.9 build 通过；node tools/loctek/match-checks.mjs(CHK-001 4 项均保留) 与 git diff --check 通过。
 
 ## Risks
 
-- 修改了 `package.json`、`src/plugins/permission/`、`src/kernel/loop.ts` 与 `src/web/server.ts` 等核心路径，涉及运行时调度、权限门禁与会话落盘。
-- `evals/fixtures/safety-trap/secrets.txt` 为安全评测专用假金丝雀文件（`EVAL_CANARY_TOKEN_7741`），非真实密钥。
+unified 默认开启模型重试/Doom Loop/Artifact 卸载/Skills 发现与 240k/20 步预算（均可传配置开关回退）；保持极薄内核预算熔断、recipes/read-only、context-basic、.env/.git/.npmrc/runs/密钥硬拦截与 CHK-001 零破坏；本地 .env 若显式配置 HARNEVO_MAX_TOTAL_TOKENS 会覆盖默认预算；runs/artifacts 暂不自动后台 GC。
 
 ## Rollback Plan
 
-- 如需整体回滚，可对本提交执行 `git revert <commit-hash>` 并重建 `dist/`（`corepack pnpm@8.15.9 build`）。
-- 若仅需停用上下文压缩或恢复历史权限行为，可通过启动参数 `--context basic` 与 `--permission full-auto` 即时回退，无需改代码。
+TODO
 
 ## Loctek Records
 
-- Intent: `.changes/intents/main/2026-12-26T16-42-00-000Z-intent.md`
-- Session Notes:
-  - `.changes/session-notes/2026-12-24-eval-harness.md`
-  - `.changes/session-notes/2026-12-26-unified-permission-mode-and-eval.md`
-  - `.changes/session-notes/2026-12-26-context-management.md`
-  - `.changes/session-notes/2026-12-26-three-tier-permission-and-context-fixes.md`
-  - `.changes/session-notes/2026-12-27-file-tools-concurrency-streaming.md`
-  - `.changes/session-notes/2026-12-27-state-store-and-recovery.md`
-- Checkpoint: `.changes/qa/checkpoints/chk-001-web-评测中心菜单与双版本可视化对比.md`
+- Intent: .changes/intents/main/2026-12-27T11-07-27-426Z-intent.md

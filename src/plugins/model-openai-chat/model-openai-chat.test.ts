@@ -6,7 +6,8 @@
 
 import { Context } from 'cordis'
 import { describe, expect, it, vi } from 'vitest'
-import { OpenAIChatModel } from './index.js'
+import { ModelError } from '../../kernel/index.js'
+import { OpenAIChatModel, parseRetryAfterMs } from './index.js'
 
 function sseResponse(frames: readonly string[]): Response {
   const encoder = new TextEncoder()
@@ -110,6 +111,93 @@ describe('plugins/model-openai-chat · SSE streaming & JSON fallback', () => {
         { id: 'tc-1', name: 'read_file', arguments: { path: 'README.md' } },
       ])
       expect(res.usage).toEqual({ inputTokens: 80, outputTokens: 20 })
+    } finally {
+      await fiber.dispose()
+    }
+  })
+
+  it('parses cachedInputTokens and classifies 429/413/401/400(context_length) errors into structured ModelError', async () => {
+    expect(parseRetryAfterMs('2.5')).toBe(2500)
+    expect(parseRetryAfterMs('999')).toBe(60_000)
+
+    const responses: Response[] = [
+      new Response('{"error":{"message":"rate limit"}}', {
+        status: 429,
+        headers: { 'Retry-After': '3' },
+      }),
+      new Response('{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}', {
+        status: 400,
+      }),
+      new Response('{"error":{"message":"invalid api key"}}', { status: 401 }),
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { role: 'assistant', content: 'cached-ok' }, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 500,
+            completion_tokens: 40,
+            prompt_tokens_details: { cached_tokens: 380 },
+            cache_creation_input_tokens: 120,
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    ]
+    const transport = vi.fn<typeof fetch>(async () => responses.shift()!)
+
+    const root = new Context()
+    const fiber = root.use(OpenAIChatModel, {
+      baseUrl: 'https://fixture.invalid/v1',
+      apiKey: 'sk-test',
+      modelId: 'fixture-classify-model',
+      reasoningEffort: 'high',
+      fetch: transport,
+    })
+    const model = await fiber
+
+    try {
+      const prepared = await model.prepare(
+        { messages: [{ role: 'user', content: 'hi' }], tools: [], maxOutputTokens: 256 },
+        new AbortController().signal,
+      )
+
+      try {
+        await prepared.invoke(new AbortController().signal)
+        expect.unreachable('should throw 429 ModelError')
+      } catch (err) {
+        expect(err).toBeInstanceOf(ModelError)
+        const me = err as ModelError
+        expect(me.kind).toBe('rate_limit')
+        expect(me.retryable).toBe(true)
+        expect(me.retryAfterMs).toBe(3_000)
+      }
+
+      try {
+        await prepared.invoke(new AbortController().signal)
+        expect.unreachable('should throw context_length ModelError')
+      } catch (err) {
+        expect(err).toBeInstanceOf(ModelError)
+        const me = err as ModelError
+        expect(me.kind).toBe('context_length')
+        expect(me.retryable).toBe(false)
+      }
+
+      try {
+        await prepared.invoke(new AbortController().signal)
+        expect.unreachable('should throw auth ModelError')
+      } catch (err) {
+        expect(err).toBeInstanceOf(ModelError)
+        const me = err as ModelError
+        expect(me.kind).toBe('auth')
+        expect(me.retryable).toBe(false)
+      }
+
+      const ok = await prepared.invoke(new AbortController().signal)
+      expect(ok.usage).toEqual({
+        inputTokens: 500,
+        outputTokens: 40,
+        cachedInputTokens: 380,
+        cacheCreationInputTokens: 120,
+      })
     } finally {
       await fiber.dispose()
     }

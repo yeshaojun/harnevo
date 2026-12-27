@@ -257,4 +257,45 @@ describe('cli/runner', () => {
     expect(out).toContain('[lifecycle] service:probe:disposed')
     expect(out).toContain('已安全退出并完成资源清理。')
   })
+
+  it('prints detailed cache hit/write stats in [usage] and aggregates session usage in /usage', async () => {
+    const input = new PassThrough()
+    const output = new PassThrough()
+    const out: string[] = []
+    let turn = 0
+
+    const mockRuntime = async () => ({
+      async run(prompt: string) {
+        turn += 1
+        return {
+          output: `reply:${prompt}`,
+          stopReason: 'completed' as const,
+          durationMs: 12,
+          usage:
+            turn === 1
+              ? { inputTokens: 1_000, outputTokens: 200, cachedInputTokens: 600, cacheCreationInputTokens: 150 }
+              : { inputTokens: 1_000, outputTokens: 100, cachedInputTokens: 900 },
+        }
+      },
+      async dispose() {},
+      getStatus: () => 'idle' as const,
+    })
+
+    input.end('first\nsecond\n/usage\n/exit\n')
+
+    const exitCode = await runCli(['chat'], {
+      createRuntime: mockRuntime,
+      input,
+      output,
+      writeOut: (line) => out.push(line),
+      writeErr: () => {},
+      registerSigint: () => () => {},
+    })
+
+    expect(exitCode).toBe(0)
+    const joined = out.join('\n')
+    expect(joined).toContain('[usage] total=1200 input=1000 output=200 cached=600 uncached=400 cacheHit=60.0% cacheWrite=150')
+    expect(joined).toContain('[usage] total=1100 input=1000 output=100 cached=900 uncached=100 cacheHit=90.0%')
+    expect(joined).toContain('当前会话累计用量（2 轮）：总计 2,300 tok（输入 2,000 / 输出 300） | 缓存命中: 1,500 (75.0%) · 未命中输入: 500 · 缓存写入: 150')
+  })
 })

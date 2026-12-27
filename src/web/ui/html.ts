@@ -55,6 +55,8 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
         </label>
         <button type="button" id="grants-clear-btn" class="pill pill-mono pill-btn" style="display:none" title="点击清空本会话免审批授权"></button>
         <span class="pill"><span id="status-dot" class="status-dot"></span><span id="status-text">连接中</span></span>
+        <span id="token-badge" class="pill pill-mono" style="display:none"></span>
+        <span id="skills-badge" class="pill pill-mono" style="display:none"></span>
         <span id="context-badge" class="pill pill-mono" style="display:none"></span>
         <span id="thinking-badge" class="pill pill-mono" style="display:none"></span>
       </div>

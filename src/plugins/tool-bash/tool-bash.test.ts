@@ -70,15 +70,23 @@ describe('plugins/tool-bash · ToolRegistry integration & safety middleware', ()
     await Promise.all([safetyFiber, bashFiber])
 
     try {
-      // 1. 正常执行与子目录 cwd
+      // 1. 正常执行、子目录 cwd 与超上限 timeoutMs 自动钳制（不因 300000 白烧整步重试）
       const ok = await registry.execute(
-        { id: 'b1', name: 'bash', arguments: { command: 'printf "hello-harnevo"', cwd: 'sub' } },
+        { id: 'b1', name: 'bash', arguments: { command: 'printf "hello-harnevo"', cwd: 'sub', timeoutMs: 300_000 } },
         new AbortController().signal,
         4096,
       )
       expect(ok.status).toBe('success')
       expect(ok.output).toContain('exitCode=0')
       expect(ok.output).toContain('hello-harnevo')
+
+      const tooSmallTimeout = await registry.execute(
+        { id: 'b1-small', name: 'bash', arguments: { command: 'pwd', timeoutMs: 50 } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(tooSmallTimeout.status).toBe('error')
+      expect(tooSmallTimeout.output).toContain('invalid_arguments')
 
       // 2. 禁止越界 cwd
       const badCwd = await registry.execute(

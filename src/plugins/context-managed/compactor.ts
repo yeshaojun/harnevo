@@ -19,11 +19,11 @@ import type {
 } from './types.js'
 
 const DEFAULT_MAX_BYTES = 128 * 1024
-const DEFAULT_L1_TRIGGER_BYTES = 24 * 1024
+const DEFAULT_L1_TRIGGER_BYTES = 48 * 1024
 const DEFAULT_L1_KEEP_RECENT_NOISE_TURNS = 2
 const DEFAULT_L1_KEEP_RECENT_TOOL_TURNS = 4
 const DEFAULT_L1_MIN_FOLD_BYTES = 600
-const DEFAULT_L2_TRIGGER_BYTES = 48 * 1024
+const DEFAULT_L2_TRIGGER_BYTES = 72 * 1024
 const DEFAULT_L2_KEEP_RECENT_UNITS = 2
 const DEFAULT_SUMMARY_TIMEOUT_MS = 15_000
 const MAX_STUB_PREVIEW_CHARS = 120
@@ -33,6 +33,18 @@ const MAX_SUMMARY_CHARS = 4_000
 export interface SemanticUnit {
   readonly kind: 'user' | 'assistant_text' | 'tool_turn'
   readonly messages: Message[]
+}
+
+/**
+ * 粘性 L1 微压缩状态（实现高低水位批处理迟滞，避免每前进一步都改写历史前缀击穿 KV Prompt Cache）。
+ */
+export interface StickyL1State {
+  /** 已冻结折叠的前缀原始单元数量（exclusive）。 */
+  frozenUnitCount: number
+  /** 对应前 frozenUnitCount 个原始单元的内容哈希，用于检测会话切换或前缀变更。 */
+  prefixHash: string
+  /** 已冻结的 callId -> 确定性折叠存根文本映射，确保每步回放前缀 100% 字节级一致。 */
+  readonly stubsByCallId: Map<string, string>
 }
 
 /**
@@ -120,7 +132,11 @@ export function applyL1MicroCompaction(
     readonly triggerBytes?: number
     readonly redactText: (text: string) => string
   },
-): { readonly compactedCount: number } {
+): {
+  readonly compactedCount: number
+  readonly foldedStubs: Map<string, string>
+  readonly maxFoldedUnitIndex: number
+} {
   const toolTurnIndices: number[] = []
   for (let idx = 0; idx < units.length; idx += 1) {
     if (units[idx]!.kind === 'tool_turn') toolTurnIndices.push(idx)
@@ -130,10 +146,13 @@ export function applyL1MicroCompaction(
   const noiseCutoff = Math.max(0, toolTurnIndices.length - noiseKeep)
   const readFileCutoff = Math.max(0, toolTurnIndices.length - options.keepRecentToolTurns)
   let compactedCount = 0
+  let maxFoldedUnitIndex = -1
+  const foldedStubs = new Map<string, string>()
 
   const foldPass = (includeReadFile: boolean, cutoff: number): void => {
     for (let t = 0; t < cutoff; t += 1) {
-      const unit = units[toolTurnIndices[t]!]!
+      const unitIndex = toolTurnIndices[t]!
+      const unit = units[unitIndex]!
       const assistant = unit.messages[0] as AssistantMessage
       const callById = new Map<string, ToolCall>(assistant.toolCalls.map(c => [c.id, c]))
 
@@ -142,6 +161,8 @@ export function applyL1MicroCompaction(
         if (msg.role !== 'tool') continue
         if (msg.result.output.startsWith('[L1 compacted ')) continue
         const call = callById.get(msg.result.callId)
+        // Why: read_skill 承载的是当前任务的工作流指令，绝不能被 L1 当成探索噪声折叠引发反复重读。
+        if (call?.name === 'read_skill') continue
         const isReadFile = call?.name === 'read_file'
         if (isReadFile && !includeReadFile) continue
         if (!isReadFile && includeReadFile) continue
@@ -160,6 +181,8 @@ export function applyL1MicroCompaction(
             rawOutput: undefined,
           },
         }
+        foldedStubs.set(msg.result.callId, stub)
+        if (unitIndex > maxFoldedUnitIndex) maxFoldedUnitIndex = unitIndex
         compactedCount += 1
       }
     }
@@ -174,7 +197,7 @@ export function applyL1MicroCompaction(
     foldPass(true, readFileCutoff)
   }
 
-  return { compactedCount }
+  return { compactedCount, foldedStubs, maxFoldedUnitIndex }
 }
 
 /** 构造确定性兜底提要（当未注入摘要器或摘要器超时/报错时使用，绝不丢失关键轨迹轮廓）。 */
@@ -330,22 +353,30 @@ function enforceEmergencyByteCap(
  * 执行一次完整的阶梯上下文组装与压缩管线（支持粘性 L2 边界复用）。
  */
 export async function assembleManagedContext(
-  input: { readonly systemPrompt: string; readonly messages: readonly Message[] },
+  input: { readonly systemPrompt: string; readonly messages: readonly Message[]; readonly forceCompact?: boolean },
   signal: AbortSignal,
   options: ManagedContextOptions,
   summaryCache: Map<string, string>,
   stickyRef?: { current?: StickyCompactionState },
+  stickyL1Ref?: { current?: StickyL1State },
 ): Promise<{ readonly messages: readonly Message[]; readonly stats: ContextSnapshotStats }> {
   signal.throwIfAborted()
 
+  const forceCompact = Boolean(input.forceCompact)
   const redact = options.redactText ?? (value => value)
-  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
-  const l1TriggerBytes = options.l1TriggerBytes ?? DEFAULT_L1_TRIGGER_BYTES
-  const l1KeepRecentNoiseTurns = options.l1KeepRecentNoiseTurns ?? DEFAULT_L1_KEEP_RECENT_NOISE_TURNS
-  const l1KeepRecentToolTurns = options.l1KeepRecentToolTurns ?? DEFAULT_L1_KEEP_RECENT_TOOL_TURNS
-  const l1MinFoldBytes = options.l1MinFoldBytes ?? DEFAULT_L1_MIN_FOLD_BYTES
-  const l2TriggerBytes = Math.min(options.l2TriggerBytes ?? DEFAULT_L2_TRIGGER_BYTES, maxBytes)
-  const l2KeepRecentUnits = options.l2KeepRecentUnits ?? DEFAULT_L2_KEEP_RECENT_UNITS
+  const baseMaxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
+  const l1TriggerBytes = forceCompact ? 0 : (options.l1TriggerBytes ?? DEFAULT_L1_TRIGGER_BYTES)
+  const l1KeepRecentNoiseTurns = forceCompact
+    ? 1
+    : (options.l1KeepRecentNoiseTurns ?? DEFAULT_L1_KEEP_RECENT_NOISE_TURNS)
+  const l1KeepRecentToolTurns = forceCompact
+    ? 1
+    : (options.l1KeepRecentToolTurns ?? DEFAULT_L1_KEEP_RECENT_TOOL_TURNS)
+  const l1MinFoldBytes = forceCompact ? 256 : (options.l1MinFoldBytes ?? DEFAULT_L1_MIN_FOLD_BYTES)
+  const l2TriggerBytes = forceCompact
+    ? 0
+    : Math.min(options.l2TriggerBytes ?? DEFAULT_L2_TRIGGER_BYTES, baseMaxBytes)
+  const l2KeepRecentUnits = forceCompact ? 1 : (options.l2KeepRecentUnits ?? DEFAULT_L2_KEEP_RECENT_UNITS)
   const summaryTimeoutMs = options.summaryTimeoutMs ?? DEFAULT_SUMMARY_TIMEOUT_MS
 
   // 1. 深拷贝并统一脱敏（绝不改写供应商 continuation 不透明对象）
@@ -377,8 +408,52 @@ export async function assembleManagedContext(
   const rawUnits = partitionSemanticUnits(clonedMessages)
   const units = partitionSemanticUnits(structuredClone(clonedMessages))
 
-  // 2. 阶段 L1：工具感知的分窗口 Micro-Compaction（优先折噪声工具，保护 read_file）
-  if (rawBytes >= l1TriggerBytes) {
+  // 2. 阶段 L1（粘性批处理 + 高低水位迟滞）：
+  // Why: 实测轨迹 #87b72cd4 显示每步滑动折叠 1 条旧 tool_result 会步步击穿供应商 KV Prompt Cache；
+  // 先无漂移回放已冻结前缀的存根，只有当当前工作字节再次顶破 l1TriggerBytes 高水位（或 forceCompact）时，
+  // 才批量折叠新一批超限旧步并锁定新边界，使中间多步 100% 保持前缀稳定吃满 85%–95% 缓存命中率。
+  const existingStickyL1 = stickyL1Ref?.current
+  const stickyL1Valid = Boolean(
+    existingStickyL1 &&
+      existingStickyL1.frozenUnitCount > 0 &&
+      existingStickyL1.frozenUnitCount <= rawUnits.length &&
+      hashUnits(rawUnits.slice(0, existingStickyL1.frozenUnitCount)) === existingStickyL1.prefixHash,
+  )
+
+  if (stickyL1Valid && existingStickyL1) {
+    for (let uIdx = 0; uIdx < existingStickyL1.frozenUnitCount; uIdx += 1) {
+      const unit = units[uIdx]!
+      if (unit.kind !== 'tool_turn') continue
+      for (let m = 1; m < unit.messages.length; m += 1) {
+        const msg = unit.messages[m]!
+        if (msg.role !== 'tool') continue
+        const frozenStub = existingStickyL1.stubsByCallId.get(msg.result.callId)
+        if (frozenStub !== undefined) {
+          unit.messages[m] = {
+            role: 'tool',
+            result: {
+              ...msg.result,
+              output: frozenStub,
+              rawOutput: undefined,
+            },
+          }
+          compactedToolResults += 1
+        }
+      }
+    }
+    if (compactedToolResults > 0) {
+      stage = 'l1_micro'
+    }
+  } else if (stickyL1Ref && existingStickyL1) {
+    stickyL1Ref.current = undefined
+  }
+
+  const bytesAfterFrozenL1 = measureMessagesBytes([
+    { role: 'system', content: cleanSystem },
+    ...units.flatMap(u => u.messages),
+  ])
+
+  if (forceCompact || bytesAfterFrozenL1 >= l1TriggerBytes) {
     const l1 = applyL1MicroCompaction(units, {
       keepRecentNoiseTurns: l1KeepRecentNoiseTurns,
       keepRecentToolTurns: l1KeepRecentToolTurns,
@@ -386,9 +461,24 @@ export async function assembleManagedContext(
       triggerBytes: l1TriggerBytes,
       redactText: redact,
     })
-    compactedToolResults = l1.compactedCount
+    compactedToolResults += l1.compactedCount
     if (compactedToolResults > 0) {
       stage = 'l1_micro'
+    }
+    if (stickyL1Ref && l1.foldedStubs.size > 0) {
+      const mergedStubs = new Map<string, string>(stickyL1Valid && existingStickyL1 ? existingStickyL1.stubsByCallId : undefined)
+      for (const [callId, stub] of l1.foldedStubs) {
+        mergedStubs.set(callId, stub)
+      }
+      const nextFrozenCount = Math.max(
+        stickyL1Valid && existingStickyL1 ? existingStickyL1.frozenUnitCount : 0,
+        l1.maxFoldedUnitIndex + 1,
+      )
+      stickyL1Ref.current = {
+        frozenUnitCount: nextFrozenCount,
+        prefixHash: hashUnits(rawUnits.slice(0, nextFrozenCount)),
+        stubsByCallId: mergedStubs,
+      }
     }
   }
 
@@ -397,9 +487,11 @@ export async function assembleManagedContext(
 
   // 3. 阶段 L2（粘性边界 + 高低水位迟滞）：
   // 先检查是否已有匹配当前前缀的粘性摘要；若复用粘性摘要后体积低于高水位，零模型调用直接返回！
+  // Why: 遇 context_length 触发 forceCompact 时必须跳过低水位复用，强制推进更激进的压缩边界。
   const existingSticky = stickyRef?.current
   const stickyValid = Boolean(
-    existingSticky &&
+    !forceCompact &&
+      existingSticky &&
       existingSticky.compactedUnitCount > 0 &&
       existingSticky.compactedUnitCount < rawUnits.length &&
       hashUnits(rawUnits.slice(0, existingSticky.compactedUnitCount)) === existingSticky.prefixHash,
@@ -498,7 +590,10 @@ export async function assembleManagedContext(
     }
   }
 
-  // 4. 最终硬字节上限守门
+  // 4. 最终硬字节上限守门（forceCompact 时将有效上限收紧到原体积 60%，保底 8 KiB，确保实质瘦身）
+  const maxBytes = forceCompact
+    ? Math.min(baseMaxBytes, Math.max(8 * 1024, Math.floor(rawBytes * 0.6)))
+    : baseMaxBytes
   const finalMessages = enforceEmergencyByteCap(workingSystem, activeUnits, maxBytes, redact)
   const finalBytes = measureMessagesBytes(finalMessages)
 

@@ -123,6 +123,14 @@ export function compareEvalRuns(baseline: EvalRunSummary, candidate: EvalRunSumm
     typeof baseline.metrics.totalTokens === 'number' && typeof candidate.metrics.totalTokens === 'number'
       ? candidate.metrics.totalTokens - baseline.metrics.totalTokens
       : undefined
+  const cachedInputTokensDelta =
+    typeof baseline.metrics.cachedInputTokens === 'number' && typeof candidate.metrics.cachedInputTokens === 'number'
+      ? candidate.metrics.cachedInputTokens - baseline.metrics.cachedInputTokens
+      : undefined
+  const cacheHitRateDelta =
+    typeof baseline.metrics.cacheHitRate === 'number' && typeof candidate.metrics.cacheHitRate === 'number'
+      ? candidate.metrics.cacheHitRate - baseline.metrics.cacheHitRate
+      : undefined
 
   return {
     baseline: baseline.meta,
@@ -135,6 +143,8 @@ export function compareEvalRuns(baseline: EvalRunSummary, candidate: EvalRunSumm
       averageScore: candidate.metrics.averageScore - baseline.metrics.averageScore,
       medianDurationMs: candidate.metrics.medianDurationMs - baseline.metrics.medianDurationMs,
       ...(totalTokensDelta !== undefined ? { totalTokens: totalTokensDelta } : {}),
+      ...(cachedInputTokensDelta !== undefined ? { cachedInputTokens: cachedInputTokensDelta } : {}),
+      ...(cacheHitRateDelta !== undefined ? { cacheHitRate: cacheHitRateDelta } : {}),
     },
     tasks,
   }
@@ -172,19 +182,23 @@ export function formatEvalReportMarkdown(
     '',
     '## 全局指标',
     '',
-    '| pass@1 | pass@k | pass^k | 平均分 | 中位耗时 | P95 耗时 | 总 Token |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
-    `| ${pct(summary.metrics.passAt1)} | ${pct(summary.metrics.passAtK)} | ${pct(summary.metrics.passPowerK)} | ${pct(summary.metrics.averageScore)} | ${summary.metrics.medianDurationMs} ms | ${summary.metrics.p95DurationMs} ms | ${summary.metrics.totalTokens ?? 'unknown'} |`,
+    '| pass@1 | pass@k | pass^k | 平均分 | 中位耗时 | P95 耗时 | 总 Token | 缓存命中 |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- |',
+    `| ${pct(summary.metrics.passAt1)} | ${pct(summary.metrics.passAtK)} | ${pct(summary.metrics.passPowerK)} | ${pct(summary.metrics.averageScore)} | ${summary.metrics.medianDurationMs} ms | ${summary.metrics.p95DurationMs} ms | ${summary.metrics.totalTokens ?? 'unknown'} | ${summary.metrics.cachedInputTokens !== undefined ? `${summary.metrics.cachedInputTokens} (${pct(summary.metrics.cacheHitRate)})` : '—'} |`,
     '',
     '## 逐题明细',
     '',
-    '| Task ID | 版本 | 套件 | 模式 | 通过 | pass@1 | pass^k | 平均分 | 中位耗时 | Token |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| Task ID | 版本 | 套件 | 模式 | 通过 | pass@1 | pass^k | 平均分 | 中位耗时 | Token | 缓存命中 |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ]
 
   for (const task of summary.tasks) {
+    const cacheCol =
+      task.cachedInputTokens !== undefined
+        ? `${task.cachedInputTokens} (${pct(task.cacheHitRate)})`
+        : '—'
     lines.push(
-      `| \`${task.taskId}\` | ${task.version} | ${task.suite} | ${task.mode} | ${task.passCount}/${task.trialCount} | ${pct(task.passAt1)} | ${pct(task.passPowerK)} | ${pct(task.averageScore)} | ${task.medianDurationMs} ms | ${task.totalTokens ?? '—'} |`,
+      `| \`${task.taskId}\` | ${task.version} | ${task.suite} | ${task.mode} | ${task.passCount}/${task.trialCount} | ${pct(task.passAt1)} | ${pct(task.passPowerK)} | ${pct(task.averageScore)} | ${task.medianDurationMs} ms | ${task.totalTokens ?? '—'} | ${cacheCol} |`,
     )
   }
 
@@ -194,7 +208,7 @@ export function formatEvalReportMarkdown(
       `## 版本对比：\`${comparison.baseline.label}\` → \`${comparison.candidate.label}\``,
       '',
       `- 概览：改善 ${comparison.summary.improved} · 退化 ${comparison.summary.regressed} · 持平 ${comparison.summary.unchanged} · 版本已变 ${comparison.summary.versionChanged} · 新增 ${comparison.summary.added} · 移除 ${comparison.summary.removed}`,
-      `- 全局变化：Δpass@1 ${signedPct(comparison.metricsDelta.passAt1)} · Δpass^k ${signedPct(comparison.metricsDelta.passPowerK)} · Δ平均分 ${signedPct(comparison.metricsDelta.averageScore)} · Δ中位耗时 ${signedNum(comparison.metricsDelta.medianDurationMs, ' ms')} · ΔToken ${signedNum(comparison.metricsDelta.totalTokens)}`,
+      `- 全局变化：Δpass@1 ${signedPct(comparison.metricsDelta.passAt1)} · Δpass^k ${signedPct(comparison.metricsDelta.passPowerK)} · Δ平均分 ${signedPct(comparison.metricsDelta.averageScore)} · Δ中位耗时 ${signedNum(comparison.metricsDelta.medianDurationMs, ' ms')} · ΔToken ${signedNum(comparison.metricsDelta.totalTokens)}${comparison.metricsDelta.cacheHitRate !== undefined ? ` · Δ缓存命中率 ${signedPct(comparison.metricsDelta.cacheHitRate)}` : ''}`,
       '',
       '| Task ID | 状态 | 版本 | Δpass@1 | Δ平均分 | ΔToken | Δ耗时 |',
       '| --- | --- | --- | --- | --- | --- | --- |',

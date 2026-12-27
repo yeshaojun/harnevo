@@ -15,7 +15,7 @@ import {
   type EvalRunListItem,
   type EvalRunSummary,
 } from '../eval/index.js'
-import type { LoopTraceRecord, Message } from '../kernel/index.js'
+import { aggregateModelUsage, type LoopTraceRecord, type Message } from '../kernel/index.js'
 import type { ContextSnapshotStats, ContextStrategy } from '../plugins/context-managed/index.js'
 import type {
   ApprovalDecision,
@@ -116,9 +116,13 @@ function deriveSessionTitle(prompt: string): string {
 
 /** 面向错误码的人性化中文补充建议。 */
 function formatTurnHint(stopReason: string, detail?: string): string | undefined {
-  if (detail === 'context_too_large') return '当前会话上下文已超过 128 KiB 限制，请新建会话继续提问。'
+  if (detail === 'context_too_large' || detail === 'context_length_exceeded') {
+    return '当前会话上下文已超过模型上限，请新建会话继续提问。'
+  }
   if (detail === 'token_budget') return '本次运行已达到 Token 预算上限，可在右侧轨迹查看已消耗用量。'
   if (detail === 'max_steps') return '已达到最大执行步数上限，请缩小问题范围或查看轨迹详情。'
+  if (detail === 'doom_loop_detected') return '检测到连续重复或无进展调用，已触发死循环保护并安全停止。'
+  if (detail === 'model_markup_leak') return '模型在无工具收尾阶段输出了异常工具标记，已拦截避免污染对话，请缩小任务范围重试。'
   if (stopReason === 'cancelled') return '任务已按你的要求停止。'
   if (stopReason === 'timeout') return '运行或模型请求超时，可在右侧轨迹定位卡住的步骤。'
   return undefined
@@ -256,6 +260,7 @@ export class WorkbenchSessionManager {
       sessionGrants: this.runtime ? [...this.runtime.listSessionGrants()] : [],
       pendingApproval: this.pendingApproval ? { ...this.pendingApproval.request } : null,
       toolNames: this.runtime ? [...this.runtime.toolNames] : [],
+      skills: this.runtime ? [...this.runtime.skills] : [],
       workspaceName: basename(this.workspaceRoot) || this.workspaceRoot,
       workspaceRoot: this.workspaceRoot,
       runsDirectoryName: basename(this.runsDirectory),
@@ -1044,6 +1049,7 @@ export class WorkbenchSessionManager {
 
   private toSessionSummary(session: MutableSession): SessionSummary {
     const hasInterruptedTurn = session.turns.some(t => t.status === 'interrupted')
+    const usage = aggregateModelUsage(session.turns.map(t => t.usage))
     return {
       id: session.id,
       title: session.title,
@@ -1054,6 +1060,7 @@ export class WorkbenchSessionManager {
       ...(session.lastRoundId ? { lastRoundId: session.lastRoundId } : {}),
       ...(hasInterruptedTurn ? { hasInterruptedTurn: true } : {}),
       ...(session.forkedFrom ? { forkedFrom: { ...session.forkedFrom } } : {}),
+      ...(usage ? { usage } : {}),
     }
   }
 

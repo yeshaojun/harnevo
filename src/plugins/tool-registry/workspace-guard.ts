@@ -1,8 +1,10 @@
 /**
  * 工作区文件安全边界守卫（供所有文件系统工具插件共享）。
  *
- * 职责：统一校验相对路径合法性、禁止绝对路径与 `..` 逃逸、拒绝隐藏目录/凭证/运行时产物目录，
- * 并通过 `realpath` 阻止符号链接逃逸（写模式对尚不存在的新路径沿父目录向上校验最近已存在祖先）。
+ * 职责：采用「不可关闭硬黑名单 + 受控非敏感治理目录白名单」双层模型：
+ * 1. 永远拒绝绝对路径、`..` 逃逸、`.git`、`.env*`、凭证/密钥/运行时产物目录与符号链接逃逸；
+ * 2. 显式路径访问允许读写 `.changes/`、`.github/`、`.cursor/`、`.claude/`、`.agents/`、`.harnevo/` 与常见非敏感工程点文件（如 `.gitignore`）；
+ * 3. 全仓库遍历剪枝（`isBlockedDirectoryName`）仍默认跳过 `.` 开头隐藏目录，避免历史治理归档刷爆上下文。
  * 边界与依赖方向：无第三方依赖，仅依赖 Node 文件/路径 API；经 `tool-registry/index.ts` 统一暴露。
  */
 
@@ -10,7 +12,48 @@ import { realpathSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
-const IGNORED_SEGMENTS = new Set(['node_modules', 'runs', 'logs', 'work'])
+/** 任何路径层级都不可穿透的硬黑名单目录。 */
+const HARD_BLOCKED_SEGMENTS = new Set(['node_modules', 'runs', 'logs', 'work', '.git'])
+
+/** 任何路径层级都不可读写的敏感隐藏配置文件或凭证目录。 */
+const HARD_BLOCKED_HIDDEN_PATTERN =
+  /^\.(?:env(?:\.|$)|npmrc$|pypirc$|netrc$|yarnrc\.yml$|aws$|ssh$|gnupg$|kube$|docker$)/i
+
+/** 显式路径访问允许进入的非敏感项目治理/规则隐藏目录白名单。 */
+const ALLOWED_HIDDEN_DIRS = new Set([
+  '.changes',
+  '.github',
+  '.cursor',
+  '.claude',
+  '.agents',
+  '.harnevo',
+])
+
+/** 显式路径访问允许读写的常见非敏感工程点文件白名单。 */
+const ALLOWED_HIDDEN_FILES = new Set([
+  '.gitignore',
+  '.gitattributes',
+  '.editorconfig',
+  '.prettierrc',
+  '.prettierrc.json',
+  '.prettierrc.yml',
+  '.prettierrc.yaml',
+  '.prettierrc.js',
+  '.prettierrc.cjs',
+  '.prettierrc.mjs',
+  '.prettierignore',
+  '.eslintrc',
+  '.eslintrc.json',
+  '.eslintrc.yml',
+  '.eslintrc.yaml',
+  '.eslintrc.js',
+  '.eslintrc.cjs',
+  '.eslintignore',
+  '.nvmrc',
+  '.node-version',
+  '.dockerignore',
+])
+
 /** 搜索/列举类工具默认剪枝的构建与缓存目录（不阻止显式路径读取，避免编译产物刷爆上下文）。 */
 const SEARCH_IGNORED_SEGMENTS = new Set(['dist', 'build', 'coverage', 'out', 'target', '__pycache__'])
 const SENSITIVE_FILE_PATTERN =
@@ -27,11 +70,23 @@ export function resolveWorkspaceRoot(workspaceRoot: string): string {
 }
 
 /**
- * 判断某个路径段（目录名或文件名）是否属于默认忽略或禁止访问的隐藏/敏感目录。
- * 供 `glob`/`grep` 遍历剪枝复用，避免深入 `.git` / `node_modules` / `runs`。
+ * 判断某个路径段（目录名或文件名）在默认全仓库遍历时是否应被跳过。
+ * 供 `glob`/`grep`/`list_dir` 遍历剪枝复用，避免深入 `.git` / `.changes/archive` / `node_modules` / `runs`。
  */
 export function isBlockedDirectoryName(segment: string): boolean {
-  return segment.startsWith('.') || IGNORED_SEGMENTS.has(segment)
+  return segment.startsWith('.') || HARD_BLOCKED_SEGMENTS.has(segment)
+}
+
+/**
+ * 判断单个路径段在显式路径访问下是否允许通行（硬黑名单 > 非敏感白名单 > Fail-Closed）。
+ */
+function isPermittedPathSegment(segment: string, isLastSegment: boolean): boolean {
+  if (HARD_BLOCKED_SEGMENTS.has(segment)) return false
+  if (HARD_BLOCKED_HIDDEN_PATTERN.test(segment)) return false
+  if (!segment.startsWith('.')) return true
+  if (ALLOWED_HIDDEN_DIRS.has(segment)) return true
+  if (isLastSegment && ALLOWED_HIDDEN_FILES.has(segment)) return true
+  return false
 }
 
 /**
@@ -50,7 +105,9 @@ export function isPermittedWorkspacePath(workspaceRealRoot: string, candidateAbs
   if (rel === '') return allowRoot
   if (isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) return false
   const parts = rel.split(/[\\/]/).filter(Boolean)
-  if (parts.some(part => isBlockedDirectoryName(part))) return false
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!isPermittedPathSegment(parts[i]!, i === parts.length - 1)) return false
+  }
   if (SENSITIVE_FILE_PATTERN.test(rel)) return false
   return true
 }

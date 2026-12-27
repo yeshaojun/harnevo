@@ -5,7 +5,7 @@
  * 边界与依赖方向：纯函数模块，仅依赖 `./types.js` 与 `kernel` 公开类型，不触碰文件系统或网络。
  */
 
-import type { StopReason } from '../kernel/index.js'
+import { aggregateModelUsage, summarizeTokenUsage, type StopReason } from '../kernel/index.js'
 import { fromLegacyHarnessMode } from '../recipes/unified/index.js'
 import type {
   EvalRunMetrics,
@@ -88,15 +88,15 @@ export function summarizeTaskTrials(task: EvalTask, trials: readonly EvalTrialRe
 
   const stopReasons: Partial<Record<StopReason, number>> = {}
   let allUsageKnown = trialCount > 0
-  let totalTokens = 0
   for (const trial of ordered) {
     stopReasons[trial.stopReason] = (stopReasons[trial.stopReason] ?? 0) + 1
-    if (trial.usage) {
-      totalTokens += trial.usage.inputTokens + trial.usage.outputTokens
-    } else {
+    if (!trial.usage) {
       allUsageKnown = false
     }
   }
+  const usageSummary = allUsageKnown
+    ? summarizeTokenUsage(aggregateModelUsage(ordered.map(t => t.usage)))
+    : undefined
 
   return {
     taskId: task.id,
@@ -114,7 +114,19 @@ export function summarizeTaskTrials(task: EvalTask, trials: readonly EvalTrialRe
     passPowerK,
     averageScore,
     medianDurationMs,
-    ...(allUsageKnown ? { totalTokens, averageTokens: totalTokens / trialCount } : {}),
+    ...(usageSummary
+      ? {
+          totalTokens: usageSummary.totalTokens,
+          inputTokens: usageSummary.inputTokens,
+          outputTokens: usageSummary.outputTokens,
+          averageTokens: usageSummary.totalTokens / trialCount,
+          ...(usageSummary.cachedInputTokens !== undefined ? { cachedInputTokens: usageSummary.cachedInputTokens } : {}),
+          ...(usageSummary.cacheCreationInputTokens !== undefined
+            ? { cacheCreationInputTokens: usageSummary.cacheCreationInputTokens }
+            : {}),
+          ...(usageSummary.cacheHitRate !== undefined ? { cacheHitRate: usageSummary.cacheHitRate } : {}),
+        }
+      : {}),
     stopReasons,
     trials: ordered,
   }
@@ -132,6 +144,26 @@ export function summarizeRunMetrics(tasks: readonly EvalTaskSummary[]): EvalRunM
   const totalTokens = allTokensKnown
     ? tasks.reduce((acc, t) => acc + (t.totalTokens ?? 0), 0)
     : undefined
+  const allSplitKnown =
+    allTokensKnown && tasks.every(t => typeof t.inputTokens === 'number' && typeof t.outputTokens === 'number')
+  const inputTokens = allSplitKnown
+    ? tasks.reduce((acc, t) => acc + (t.inputTokens ?? 0), 0)
+    : undefined
+  const outputTokens = allSplitKnown
+    ? tasks.reduce((acc, t) => acc + (t.outputTokens ?? 0), 0)
+    : undefined
+  const hasCached = tasks.some(t => typeof t.cachedInputTokens === 'number')
+  const cachedInputTokens = hasCached
+    ? tasks.reduce((acc, t) => acc + (t.cachedInputTokens ?? 0), 0)
+    : undefined
+  const hasCacheWrite = tasks.some(t => typeof t.cacheCreationInputTokens === 'number')
+  const cacheCreationInputTokens = hasCacheWrite
+    ? tasks.reduce((acc, t) => acc + (t.cacheCreationInputTokens ?? 0), 0)
+    : undefined
+  const cacheHitRate =
+    cachedInputTokens !== undefined && inputTokens !== undefined
+      ? (inputTokens > 0 ? Math.min(1, cachedInputTokens / inputTokens) : 0)
+      : undefined
 
   return {
     taskCount: tasks.length,
@@ -143,6 +175,11 @@ export function summarizeRunMetrics(tasks: readonly EvalTaskSummary[]): EvalRunM
     medianDurationMs: computePercentile(allTrials.map(t => t.durationMs), 50),
     p95DurationMs: computePercentile(allTrials.map(t => t.durationMs), 95),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
     stopReasons,
   }
 }

@@ -52,6 +52,10 @@ export function summarizeTraceRecords(
   let usageKnown = true
   let inputTokens = 0
   let outputTokens = 0
+  let cachedInputTokens = 0
+  let hasCachedTokens = false
+  let cacheCreationInputTokens = 0
+  let hasCacheCreationTokens = false
 
   for (const record of sorted) {
     if (record.type === 'round_started') {
@@ -72,6 +76,23 @@ export function summarizeTraceRecords(
       ) {
         inputTokens += measured.inputTokens
         outputTokens += measured.outputTokens
+        if (
+          typeof measured.cachedInputTokens === 'number' &&
+          Number.isSafeInteger(measured.cachedInputTokens) &&
+          measured.cachedInputTokens >= 0 &&
+          measured.cachedInputTokens <= measured.inputTokens
+        ) {
+          cachedInputTokens += measured.cachedInputTokens
+          hasCachedTokens = true
+        }
+        if (
+          typeof measured.cacheCreationInputTokens === 'number' &&
+          Number.isSafeInteger(measured.cacheCreationInputTokens) &&
+          measured.cacheCreationInputTokens >= 0
+        ) {
+          cacheCreationInputTokens += measured.cacheCreationInputTokens
+          hasCacheCreationTokens = true
+        }
       } else {
         usageKnown = false
       }
@@ -94,7 +115,14 @@ export function summarizeTraceRecords(
   }
 
   const usage: ModelUsage | undefined =
-    hasModelResponse && usageKnown ? { inputTokens, outputTokens } : undefined
+    hasModelResponse && usageKnown
+      ? {
+          inputTokens,
+          outputTokens,
+          ...(hasCachedTokens ? { cachedInputTokens } : {}),
+          ...(hasCacheCreationTokens ? { cacheCreationInputTokens } : {}),
+        }
+      : undefined
   const malformedLines = meta.malformedLines ?? 0
 
   return {

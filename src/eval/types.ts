@@ -225,6 +225,16 @@ export interface EvalTaskSummary {
   readonly medianDurationMs: number
   /** 所有 Trial 均具备已知用量时的累计总 Token（input + output）。 */
   readonly totalTokens?: number
+  /** 所有 Trial 均具备已知用量时的累计输入 Token。 */
+  readonly inputTokens?: number
+  /** 所有 Trial 均具备已知用量时的累计输出 Token。 */
+  readonly outputTokens?: number
+  /** 已知缓存读取命中 Token 总数（缺失表示模型未提供缓存明细）。 */
+  readonly cachedInputTokens?: number
+  /** 已知缓存写入 Token 总数。 */
+  readonly cacheCreationInputTokens?: number
+  /** 缓存命中率（cachedInputTokens / inputTokens，范围 0..1）。 */
+  readonly cacheHitRate?: number
   /** 所有 Trial 均具备已知用量时的单 Trial 平均 Token。 */
   readonly averageTokens?: number
   /** 按 StopReason 统计的结束分布。 */
@@ -289,6 +299,16 @@ export interface EvalRunMetrics {
   readonly p95DurationMs: number
   /** 所有任务均具备已知用量时的总 Token；否则省略。 */
   readonly totalTokens?: number
+  /** 所有任务均具备已知用量时的累计输入 Token。 */
+  readonly inputTokens?: number
+  /** 所有任务均具备已知用量时的累计输出 Token。 */
+  readonly outputTokens?: number
+  /** 已知缓存读取命中 Token 总数。 */
+  readonly cachedInputTokens?: number
+  /** 已知缓存写入 Token 总数。 */
+  readonly cacheCreationInputTokens?: number
+  /** 全局缓存命中率（cachedInputTokens / inputTokens，范围 0..1）。 */
+  readonly cacheHitRate?: number
   /** 全局按 StopReason 归类的结束分布。 */
   readonly stopReasons: Readonly<Partial<Record<StopReason, number>>>
 }
@@ -391,6 +411,8 @@ export interface EvalComparison {
     readonly averageScore: number
     readonly medianDurationMs: number
     readonly totalTokens?: number
+    readonly cachedInputTokens?: number
+    readonly cacheHitRate?: number
   }
   /** 逐题对比明细。 */
   readonly tasks: readonly EvalTaskComparison[]

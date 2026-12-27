@@ -175,4 +175,66 @@ describe('recipes/unified · single runtime with dynamic permission modes', () =
     app.setPermissionMode('full-auto')
     expect(app.permissionMode).toBe('full-auto')
   })
+
+  it('automatically retries 429 rate-limit responses and offloads oversized tool output with deferred read_artifact activation', async () => {
+    let httpAttempts = 0
+    let seenArtifactId = ''
+
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      httpAttempts += 1
+      const body = JSON.parse(String(init?.body)) as Record<string, any>
+      if (httpAttempts === 1) {
+        return new Response('{"error":{"message":"rate limit"}}', {
+          status: 429,
+          headers: { 'Retry-After': '0' },
+        })
+      }
+      if (httpAttempts === 2) {
+        // 首次正常返回：调用 bash 产生超过 2048B 的大输出
+        expect(body.tools.map((t: { function: { name: string } }) => t.function.name)).not.toContain('read_artifact')
+        return toolCallResponse(
+          'big-bash',
+          'bash',
+          {
+            command:
+              'node -e "console.log(\'HEAD_MARKER_1\'); for (let i=0;i<220;i++) console.log(\'MID_LINE_\'+i+\' \'+\'z\'.repeat(30)); console.log(\'NEEDLE_SECRET_LINE\'); console.log(\'TAIL_MARKER_999\');"',
+          },
+        )
+      }
+      if (httpAttempts === 3) {
+        const lastToolMsg = String(body.messages.at(-1).content)
+        expect(lastToolMsg).toContain('HEAD_MARKER_1')
+        expect(lastToolMsg).toContain('TAIL_MARKER_999')
+        const match = lastToolMsg.match(/artifactId="([a-z0-9_-]+)"/)
+        expect(match?.[1]).toBeTruthy()
+        seenArtifactId = match![1]!
+        // 触发卸载后，read_artifact 已自动激活进入模型 tools 列表
+        expect(body.tools.map((t: { function: { name: string } }) => t.function.name)).toContain('read_artifact')
+        return toolCallResponse('read-art', 'read_artifact', { artifactId: seenArtifactId, query: 'NEEDLE_SECRET_LINE' })
+      }
+      const artResult = String(body.messages.at(-1).content)
+      expect(artResult).toContain('NEEDLE_SECRET_LINE')
+      return finalReply('已自动重试 429 并通过 read_artifact 精准检出 NEEDLE_SECRET_LINE 与 TAIL_MARKER_999。')
+    })
+
+    const app = await createUnifiedRuntime({
+      workspaceRoot: root,
+      permissionMode: 'full-auto',
+      budget: { maxToolOutputBytes: 2_048 },
+      resilience: { maxRetries: 2, sleep: async () => {} },
+      model: {
+        baseUrl: 'https://fixture.invalid/v1',
+        apiKey: FAKE_KEY,
+        modelId: 'fixture-unified-model',
+        reasoningEffort: 'high',
+        fetch: transport,
+      },
+    })
+    runtimes.push(app)
+
+    const res = await app.run('运行命令并查找关键标记')
+    expect(res.stopReason).toBe('completed')
+    expect(res.output).toContain('NEEDLE_SECRET_LINE')
+    expect(httpAttempts).toBe(4)
+  })
 })

@@ -3,19 +3,24 @@
  * 依赖方向：kernel IR + Cordis + 内置 fetch；不执行工具，不控制 Loop，不自动重试。
  */
 import { Service, type Context } from 'cordis'
-import type {
-  AssistantMessage,
-  ModelAdapter,
-  ModelRequest,
-  ModelResponse,
-  ModelStreamDelta,
-  PreparedModelCall,
-  ThinkingMode,
+import {
+  ModelError,
+  type AssistantMessage,
+  type ModelAdapter,
+  type ModelRequest,
+  type ModelResponse,
+  type ModelStreamDelta,
+  type PreparedModelCall,
+  type ThinkingMode,
 } from '../../kernel/index.js'
 
 declare module 'cordis' { interface Context { model: ModelAdapter } }
 
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+const MAX_ERROR_BODY_BYTES = 4 * 1024
+const MAX_RETRY_AFTER_MS = 60_000
+const CONTEXT_LENGTH_ERROR_PATTERN =
+  /(?:context_length_exceeded|maximum context length|too many tokens|prompt is too long|input is too long|request too large|context window|max_prompt_tokens|token limit)/i
 
 /** 当前已验证网关的单模型连接配置，密钥不进入请求快照。 */
 export interface ChatModelOptions {
@@ -44,9 +49,20 @@ function mapFinishReason(raw: unknown): ModelResponse['finishReason'] {
   return typeof raw === 'string' ? reasons[raw] ?? 'unknown' : 'unknown'
 }
 
-/** 校验并提取合法的非负整数模型用量。 */
+/** 校验并提取合法的非负整数模型用量（含 Prompt Cache 命中读取与写入 Token）。 */
 function parseUsage(raw: unknown): ModelResponse['usage'] | undefined {
-  const measured = raw as { prompt_tokens?: number; completion_tokens?: number } | undefined
+  const measured = raw as {
+    prompt_tokens?: number
+    completion_tokens?: number
+    prompt_tokens_details?: {
+      cached_tokens?: number
+      cache_write_tokens?: number
+      cache_creation_tokens?: number
+    }
+    cache_read_input_tokens?: number
+    prompt_cache_hit_tokens?: number
+    cache_creation_input_tokens?: number
+  } | undefined
   if (
     measured &&
     Number.isSafeInteger(measured.prompt_tokens) &&
@@ -54,9 +70,116 @@ function parseUsage(raw: unknown): ModelResponse['usage'] | undefined {
     measured.prompt_tokens! >= 0 &&
     measured.completion_tokens! >= 0
   ) {
-    return { inputTokens: measured.prompt_tokens!, outputTokens: measured.completion_tokens! }
+    const rawCached =
+      measured.prompt_tokens_details?.cached_tokens ??
+      measured.cache_read_input_tokens ??
+      measured.prompt_cache_hit_tokens
+    const cachedInputTokens =
+      typeof rawCached === 'number' &&
+      Number.isSafeInteger(rawCached) &&
+      rawCached >= 0 &&
+      rawCached <= measured.prompt_tokens!
+        ? rawCached
+        : undefined
+    const rawCacheWrite =
+      measured.cache_creation_input_tokens ??
+      measured.prompt_tokens_details?.cache_write_tokens ??
+      measured.prompt_tokens_details?.cache_creation_tokens
+    const cacheCreationInputTokens =
+      typeof rawCacheWrite === 'number' &&
+      Number.isSafeInteger(rawCacheWrite) &&
+      rawCacheWrite >= 0
+        ? rawCacheWrite
+        : undefined
+    return {
+      inputTokens: measured.prompt_tokens!,
+      outputTokens: measured.completion_tokens!,
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+      ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+    }
   }
   return undefined
+}
+
+/** 解析 HTTP Retry-After 响应头（支持秒数或 HTTP Date），超范围安全封顶。 */
+export function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | undefined {
+  if (!headerValue) return undefined
+  const trimmed = headerValue.trim()
+  if (!trimmed) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed)
+    if (!Number.isFinite(seconds) || seconds < 0) return undefined
+    return Math.min(MAX_RETRY_AFTER_MS, Math.round(seconds * 1_000))
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isFinite(dateMs)) return undefined
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, dateMs - nowMs))
+}
+
+/** 有界读取 HTTP 错误响应体用于分类（绝不无限读取或泄露敏感字段）。 */
+async function readBoundedErrorBody(response: Response): Promise<string> {
+  const reader = response.body?.getReader()
+  if (!reader) return ''
+  const decoder = new TextDecoder()
+  let text = ''
+  let bytes = 0
+  try {
+    while (bytes < MAX_ERROR_BODY_BYTES) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      const slice = chunk.value.subarray(0, MAX_ERROR_BODY_BYTES - bytes)
+      bytes += slice.length
+      text += decoder.decode(slice, { stream: true })
+    }
+    text += decoder.decode()
+    await reader.cancel().catch(() => {})
+  } catch {
+    // 忽略错误体读取异常，退回按状态码分类
+  } finally {
+    reader.releaseLock()
+  }
+  return text
+}
+
+/** 根据 HTTP 状态码与有限错误体构造结构化 ModelError。 */
+function classifyHttpError(status: number, bodyText: string, retryAfterHeader: string | null): ModelError {
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader)
+  if (status === 429) {
+    return new ModelError('rate_limit', `model_http_${status}`, {
+      statusCode: status,
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    })
+  }
+  if (status === 408 || status === 500 || status === 502 || status === 503 || status === 504 || status === 529) {
+    return new ModelError('server_error', `model_http_${status}`, {
+      statusCode: status,
+      retryable: true,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    })
+  }
+  if (status === 413 || ((status === 400 || status === 422) && CONTEXT_LENGTH_ERROR_PATTERN.test(bodyText))) {
+    return new ModelError('context_length', `model_context_length_${status}`, {
+      statusCode: status,
+      retryable: false,
+    })
+  }
+  if (status === 401 || status === 403) {
+    return new ModelError('auth', `model_http_${status}`, {
+      statusCode: status,
+      retryable: false,
+    })
+  }
+  if (status >= 400 && status < 500) {
+    return new ModelError('bad_request', `model_http_${status}`, {
+      statusCode: status,
+      retryable: false,
+    })
+  }
+  return new ModelError('unknown', `model_http_${status}`, {
+    statusCode: status,
+    retryable: status >= 500,
+  })
 }
 
 /** 当前网关的原生思考映射；不把该规则推广到所有兼容服务。 */
@@ -101,24 +224,37 @@ export class OpenAIChatModel extends Service implements ModelAdapter {
       ...(request.thinking === 'enabled' ? { reasoning_effort: this.options.reasoningEffort, include_reasoning: true } : {}),
     }
     const body = JSON.stringify(payload)
-    if (Buffer.byteLength(body) > 256 * 1024) throw new Error('model_request_too_large')
+    if (Buffer.byteLength(body) > 256 * 1024) {
+      throw new ModelError('context_length', 'model_request_too_large', { retryable: false })
+    }
 
     return {
       snapshot: JSON.parse(body) as Record<string, unknown>,
       invoke: async (invokeSignal, onDelta) => {
-        const response = await (this.options.fetch ?? fetch)(this.endpoint, {
-          method: 'POST',
-          redirect: 'error',
-          signal: invokeSignal,
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.options.apiKey}` },
-          body,
-        })
+        let response: Response
+        try {
+          response = await (this.options.fetch ?? fetch)(this.endpoint, {
+            method: 'POST',
+            redirect: 'error',
+            signal: invokeSignal,
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.options.apiKey}` },
+            body,
+          })
+        } catch (error) {
+          if (invokeSignal.aborted) throw error
+          throw new ModelError('network', 'model_network_error', { retryable: true, cause: error })
+        }
         if (!response.ok) {
-          await response.body?.cancel()
-          throw new Error(`model_http_${response.status}`)
+          const errorBody = await readBoundedErrorBody(response)
+          throw classifyHttpError(response.status, errorBody, response.headers.get('retry-after'))
         }
         const reader = response.body?.getReader()
-        if (!reader) throw new Error('model_response_empty')
+        if (!reader) {
+          throw new ModelError('stream_interrupted', 'model_response_empty', {
+            retryable: true,
+            partialStreamEmitted: false,
+          })
+        }
 
         const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
         if (contentType.includes('text/event-stream')) {
@@ -141,6 +277,14 @@ export class OpenAIChatModel extends Service implements ModelAdapter {
             text += decoder.decode(chunk.value, { stream: true })
           }
           text += decoder.decode()
+        } catch (error) {
+          if (invokeSignal.aborted) throw error
+          if (error instanceof Error && error.message === 'model_response_too_large') throw error
+          throw new ModelError('stream_interrupted', 'model_response_read_failed', {
+            retryable: true,
+            partialStreamEmitted: false,
+            cause: error,
+          })
         } finally {
           reader.releaseLock()
         }
@@ -166,6 +310,7 @@ export class OpenAIChatModel extends Service implements ModelAdapter {
     let content = ''
     let reasoningContent = ''
     let hasReasoning = false
+    let emittedTextDelta = false
     let finishReason = 'unknown' as ModelResponse['finishReason']
     let usage: ModelResponse['usage'] | undefined
     const toolAcc = new Map<number, { id: string; type: string; name: string; arguments: string }>()
@@ -191,6 +336,7 @@ export class OpenAIChatModel extends Service implements ModelAdapter {
 
       if (typeof delta.content === 'string' && delta.content.length > 0) {
         content += delta.content
+        if (onDelta) emittedTextDelta = true
         onDelta?.({ type: 'text', text: delta.content })
       }
       if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
@@ -240,6 +386,14 @@ export class OpenAIChatModel extends Service implements ModelAdapter {
           handleFrame(line.slice(5))
         }
       }
+    } catch (error) {
+      if (signal.aborted) throw error
+      if (error instanceof Error && error.message === 'model_response_too_large') throw error
+      throw new ModelError('stream_interrupted', 'model_stream_interrupted', {
+        retryable: !emittedTextDelta,
+        partialStreamEmitted: emittedTextDelta,
+        cause: error,
+      })
     } finally {
       reader.releaseLock()
     }

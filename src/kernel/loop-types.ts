@@ -74,6 +74,73 @@ export interface ModelUsage {
   readonly inputTokens: number
   /** 实际输出用量，包含接口计入输出的推理用量。 */
   readonly outputTokens: number
+  /** 可选的 Prompt Cache 命中（读取）输入 Token 数（属于 inputTokens 子集，0 表示明确未命中）。 */
+  readonly cachedInputTokens?: number
+  /** 可选的 Prompt Cache 写入（创建）输入 Token 数（部分网关/模型支持时返回）。 */
+  readonly cacheCreationInputTokens?: number
+}
+
+/** 归一化聚合后的 Token 与 Prompt Cache 统计摘要（跨内核、CLI、Web 与 Eval 统一口径）。 */
+export interface TokenUsageSummary {
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly totalTokens: number
+  /** 已知缓存读取命中 Token 总数（缺失表示模型/网关未提供缓存明细）。 */
+  readonly cachedInputTokens?: number
+  /** 未命中缓存的输入 Token 总数（仅在 cachedInputTokens 已知时计算）。 */
+  readonly uncachedInputTokens?: number
+  /** 已知缓存写入 Token 总数。 */
+  readonly cacheCreationInputTokens?: number
+  /** 缓存命中率（cachedInputTokens / inputTokens，范围 0..1；仅在 cachedInputTokens 已知时计算）。 */
+  readonly cacheHitRate?: number
+}
+
+/** 结构化模型调用错误分类（用于弹性重试、溢出自救与轨迹归因）。 */
+export type ModelErrorKind =
+  | 'rate_limit'
+  | 'server_error'
+  | 'network'
+  | 'stream_interrupted'
+  | 'context_length'
+  | 'auth'
+  | 'bad_request'
+  | 'unknown'
+
+/** 结构化模型错误选项。 */
+export interface ModelErrorOptions {
+  /** 可选 HTTP 状态码（例如 429 / 503 / 413）。 */
+  readonly statusCode?: number
+  /** 该错误是否属于可安全重试的幂等瞬态故障。 */
+  readonly retryable?: boolean
+  /** 服务端通过 Retry-After 建议的退避毫秒数（已校验并封顶）。 */
+  readonly retryAfterMs?: number
+  /** 是否已在本次流式请求中向外推送过部分正文增量（为 true 时禁止静默重试避免重复吐字）。 */
+  readonly partialStreamEmitted?: boolean
+  /** 可选底层错误原因（绝不携带凭证原文）。 */
+  readonly cause?: unknown
+}
+
+/**
+ * 供应商无关的结构化模型异常：由模型适配器抛出，供弹性重试层与极薄内核精准决策。
+ */
+export class ModelError extends Error {
+  readonly kind: ModelErrorKind
+  readonly statusCode?: number
+  readonly retryable: boolean
+  readonly retryAfterMs?: number
+  readonly partialStreamEmitted: boolean
+
+  constructor(kind: ModelErrorKind, message: string, options: ModelErrorOptions = {}) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined)
+    this.name = 'ModelError'
+    this.kind = kind
+    this.statusCode = options.statusCode
+    this.partialStreamEmitted = Boolean(options.partialStreamEmitted)
+    this.retryable = this.partialStreamEmitted
+      ? false
+      : Boolean(options.retryable ?? (kind === 'rate_limit' || kind === 'server_error' || kind === 'network'))
+    this.retryAfterMs = options.retryAfterMs
+  }
 }
 
 /** 统一模型请求；首版没有任务规划路由或自动模型切换。 */
@@ -129,6 +196,8 @@ export interface ContextInput {
   readonly systemPrompt: string
   /** 已追加的用户问题与完整模型/工具交互，不含隐式规划阶段。 */
   readonly messages: readonly Message[]
+  /** 可选强制压缩标记：当模型返回 context_length 错误触发响应式自救时由内核显式传入。 */
+  readonly forceCompact?: boolean
 }
 
 /** 上下文端口；首版只做组装与窗口校验，不做有损压缩或规划调用。 */
@@ -177,14 +246,76 @@ interface TraceEnvelope {
   readonly at: string
 }
 
-/** Round → Request → Record 的最小事件联合，尚未启用持久化恢复。 */
+/** Round → Request → Record 的最小事件联合，含受控 Hook 与容错治理可观测记录。 */
 export type LoopTraceRecord = TraceEnvelope & (
   | { readonly type: 'round_started'; readonly input: string; readonly modelId: string; readonly budget?: LoopBudget; readonly thinking?: ThinkingMode }
   | { readonly type: 'model_request'; readonly requestId: string; readonly snapshot: Readonly<Record<string, unknown>> }
   | { readonly type: 'model_response'; readonly requestId: string; readonly response: ModelResponse; readonly durationMs?: number }
   | { readonly type: 'tool_result'; readonly requestId: string; readonly result: ToolResult; readonly durationMs?: number }
+  | { readonly type: 'hook_event'; readonly hook: string; readonly phase: 'before_model' | 'before_tool' | 'after_tool' | 'model_retry' | 'reactive_compaction'; readonly action: string; readonly detail?: string }
   | { readonly type: 'round_finished'; readonly stopReason: StopReason; readonly detail?: string; readonly durationMs?: number }
 )
+
+/** 模型请求前受控 Hook 上下文。 */
+export interface BeforeModelHookContext {
+  readonly roundId: string
+  readonly step: number
+  readonly maxSteps: number
+  readonly messages: readonly Message[]
+}
+
+/** 模型请求前 Hook 返回的受控指令（不能修改预算或绕过安全底线）。 */
+export type BeforeModelHookResult =
+  | void
+  | { readonly action: 'continue' }
+  | { readonly action: 'inject_reminder'; readonly reminder: string; readonly reason?: string }
+  | { readonly action: 'force_wrap_up'; readonly reminder: string; readonly reason: string }
+  | { readonly action: 'abort'; readonly stopReason?: StopReason; readonly detail: string }
+
+/** 工具执行前受控 Hook 上下文。 */
+export interface BeforeToolHookContext {
+  readonly roundId: string
+  readonly step: number
+  readonly call: ToolCall
+}
+
+/** 工具执行前 Hook 返回的受控指令：可放行或短路返回错误文本强制模型换路。 */
+export type BeforeToolHookResult =
+  | void
+  | { readonly action: 'allow' }
+  | { readonly action: 'block'; readonly output: string; readonly reason: string }
+
+/** 工具执行后受控 Hook 上下文。 */
+export interface AfterToolHookContext {
+  readonly roundId: string
+  readonly step: number
+  readonly call: ToolCall
+  readonly result: ToolResult
+  readonly durationMs: number
+}
+
+/** 工具执行后 Hook 返回的受控指令。 */
+export type AfterToolHookResult =
+  | void
+  | { readonly action: 'continue' }
+  | { readonly action: 'inject_reminder'; readonly reminder: string; readonly reason?: string }
+  | { readonly action: 'force_wrap_up'; readonly reminder: string; readonly reason: string }
+  | { readonly action: 'abort'; readonly stopReason?: StopReason; readonly detail: string }
+
+/**
+ * 受控主循环横切钩子契约（LoopHooks）。
+ * 边界：仅在有限生命周期点介入，不能放宽预算、跳过取消信号或破坏工具调用配对不变量。
+ */
+export interface LoopHooks {
+  /** 用于轨迹与日志归因的稳定 Hook 标识。 */
+  readonly name: string
+  /** 每次组装上下文并调用模型前触发。 */
+  beforeModel?(ctx: BeforeModelHookContext): BeforeModelHookResult | Promise<BeforeModelHookResult>
+  /** 每个工具调用派发到 ToolRuntime 前触发；返回 block 时绝不执行底层工具。 */
+  beforeTool?(ctx: BeforeToolHookContext): BeforeToolHookResult | Promise<BeforeToolHookResult>
+  /** 每个工具结果落盘后按原序触发。 */
+  afterTool?(ctx: AfterToolHookContext): AfterToolHookResult | Promise<AfterToolHookResult>
+}
 
 /** 强制轨迹端口；记录失败须停止新模型/工具调用，不能静默转成无日志运行。 */
 export interface TrajectoryObserver {
@@ -224,6 +355,12 @@ export interface LoopOptions {
   readonly maxToolConcurrency?: number
   /** 可选正文流式增量回调（仅用于实时渲染，最终结果与轨迹仍以完整 ModelResponse 为准）。 */
   readonly onTextDelta?: (text: string) => void
+  /** 可选受控横切钩子列表（如 Doom Loop 守卫），按注册顺序依次执行且具备异常隔离。 */
+  readonly hooks?: readonly LoopHooks[]
+  /** 遇模型 context_length 超长错误时是否允许自动触发 1 次强制压缩再重试（默认 false，保留基线契约）。 */
+  readonly reactiveCompaction?: boolean
+  /** 整次运行内允许触发响应式压缩重试的最大次数（默认 1，防无限重试循环）。 */
+  readonly maxReactiveCompactions?: number
 }
 
 /** Loop 返回结果；completed 只表示交互结束，不表示外部任务验收通过。 */

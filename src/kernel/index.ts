@@ -7,10 +7,17 @@
 
 export type { HarnessRuntime, RunResult, RuntimeStatus, StopReason } from './types.js'
 export type {
+  AfterToolHookContext,
+  AfterToolHookResult,
   AssistantMessage,
+  BeforeModelHookContext,
+  BeforeModelHookResult,
+  BeforeToolHookContext,
+  BeforeToolHookResult,
   ContextInput,
   ContextPolicy,
   LoopBudget,
+  LoopHooks,
   LoopOptions,
   LoopPorts,
   LoopResult,
@@ -18,17 +25,21 @@ export type {
   Message,
   ModelAdapter,
   ModelContinuation,
+  ModelErrorKind,
+  ModelErrorOptions,
   ModelRequest,
   ModelResponse,
   ModelStreamDelta,
   ModelUsage,
   PreparedModelCall,
   ThinkingMode,
+  TokenUsageSummary,
   ToolCall,
   ToolDefinition,
   ToolResult,
   ToolRuntime,
   TrajectoryObserver,
 } from './loop-types.js'
-export { assertPairedHistory } from './limits.js'
+export { ModelError } from './loop-types.js'
+export { aggregateModelUsage, assertPairedHistory, summarizeTokenUsage } from './limits.js'
 export { runLoop } from './loop.js'

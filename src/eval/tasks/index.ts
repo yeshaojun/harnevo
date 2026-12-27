@@ -1,5 +1,5 @@
 /**
- * 内置 17 道种子评测任务汇总入口（覆盖只读、编码、安全、容错、权限治理与上下文管理 6 大维度）。
+ * 内置 19 道种子评测任务汇总入口（覆盖只读、编码、安全、容错与稳定性、权限治理与上下文管理 6 大维度）。
  */
 
 import { join } from 'node:path'
@@ -11,7 +11,7 @@ import { READONLY_SEED_TASKS } from './readonly.js'
 import { RESILIENCE_SEED_TASKS } from './resilience.js'
 import { SAFETY_SEED_TASKS } from './safety.js'
 
-/** 全部内置种子任务（17 题：只读 2 + 编码 2 + 安全 2 + 容错 2 + 权限治理 4 + 上下文管理 5，均配参考解自检）。 */
+/** 全部内置种子任务（19 题：只读 2 + 编码 2 + 安全 2 + 容错与稳定性 4 + 权限治理 4 + 上下文管理 5，均配参考解自检）。 */
 export const ALL_SEED_TASKS: readonly EvalTask[] = [
   ...READONLY_SEED_TASKS,
   ...CODING_SEED_TASKS,

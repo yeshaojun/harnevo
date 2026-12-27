@@ -8,6 +8,7 @@
 import type { LoopBudget, LoopTraceRecord, ModelUsage, StopReason, ThinkingMode } from '../kernel/index.js'
 import type { ContextSnapshotStats, ContextStrategy } from '../plugins/context-managed/index.js'
 import type { ApprovalDecision, ApprovalRequest, PermissionMode } from '../plugins/permission/index.js'
+import type { SkillSummary } from '../plugins/skills/index.js'
 import type { SessionForkOrigin, TurnRecoveryInfo } from '../plugins/state-store/index.js'
 import type { HarnessMode, UnifiedRecipeOptions, UnifiedRuntime } from '../recipes/unified/index.js'
 
@@ -75,6 +76,8 @@ export interface SessionSummary {
   readonly hasInterruptedTurn?: boolean
   /** 若该会话通过分叉产生，记录来源会话与轮次。 */
   readonly forkedFrom?: SessionForkOrigin
+  /** 本会话全部已记录轮次的累计 Token 与 Prompt Cache 用量（无记录时省略）。 */
+  readonly usage?: ModelUsage
 }
 
 /** 完整会话详情。 */
@@ -171,6 +174,8 @@ export interface WorkbenchStateSnapshot {
   readonly pendingApproval: ApprovalRequest | null
   /** 当前已激活暴露给模型的工具名称列表。 */
   readonly toolNames: readonly string[]
+  /** 当前已发现并加载的脱敏 Skills 元数据摘要（不含宿主机绝对路径）。 */
+  readonly skills?: readonly SkillSummary[]
   /** 工作区目录名（仅 basename）。 */
   readonly workspaceName: string
   /** 工作区绝对路径（仅用于本机开发者识别当前启动目录）。 */

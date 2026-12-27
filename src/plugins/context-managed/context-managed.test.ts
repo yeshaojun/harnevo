@@ -272,4 +272,110 @@ describe('plugins/context-managed', () => {
       await fiber.dispose()
     }
   })
+
+  it('aggressively shrinks context when forceCompact is true (reactive compaction after 413/context_length)', async () => {
+    const root = new Context()
+    const fiber = root.use(ManagedContext, {
+      l1TriggerBytes: 100_000,
+      l2TriggerBytes: 100_000,
+      maxBytes: 128_000,
+    })
+    const service = await fiber
+
+    try {
+      const messages: Message[] = [
+        { role: 'user', content: '请修复支付模块报错' },
+        ...makeToolTurn('fc1', 'read_file', 'src/pay.ts', 'p'.repeat(4_000)),
+        ...makeToolTurn('fc2', 'bash', 'pnpm test', 'e'.repeat(4_000)),
+        ...makeToolTurn('fc3', 'read_file', 'src/err.ts', 't'.repeat(2_000)),
+      ]
+
+      const normal = await service.assemble({ systemPrompt: 'SYS', messages }, new AbortController().signal)
+      const normalBytes = Buffer.byteLength(JSON.stringify(normal), 'utf8')
+      expect(service.getLastStats()?.stage).toBe('none')
+
+      const forced = await service.assemble(
+        { systemPrompt: 'SYS', messages, forceCompact: true },
+        new AbortController().signal,
+      )
+      expect(() => assertPairedHistory(forced)).not.toThrow()
+      const forcedBytes = Buffer.byteLength(JSON.stringify(forced), 'utf8')
+      expect(forcedBytes).toBeLessThan(normalBytes)
+      expect(forced[1]).toEqual({ role: 'user', content: '请修复支付模块报错' })
+      expect(service.getLastStats()?.stage).not.toBe('none')
+    } finally {
+      await fiber.dispose()
+    }
+  })
+
+  it('freezes L1 compacted prefix via sticky batching so subsequent steps below triggerBytes preserve exact prefix bytes for KV cache', async () => {
+    const root = new Context()
+    const fiber = root.use(ManagedContext, {
+      l1TriggerBytes: 5_000,
+      l1KeepRecentNoiseTurns: 2,
+      l1KeepRecentToolTurns: 4,
+      l1MinFoldBytes: 600,
+      l2TriggerBytes: 60_000,
+      maxBytes: 128_000,
+    })
+    const service = await fiber
+
+    try {
+      const step3: Message[] = [
+        { role: 'user', content: '排查构建问题' },
+        ...makeToolTurn('b1', 'bash', 'cmd1', `OLD_NOISE_1_${'a'.repeat(3_200)}`),
+        ...makeToolTurn('b2', 'bash', 'cmd2', `RECENT_NOISE_2_${'b'.repeat(1_200)}`),
+        ...makeToolTurn('b3', 'bash', 'cmd3', `RECENT_NOISE_3_${'c'.repeat(1_200)}`),
+      ]
+
+      // 首次突破 5_000B：批量 L1 折叠 b1，压回 ~3.5 KiB 并冻结边界
+      const out1 = await service.assemble({ systemPrompt: 'SYS', messages: step3 }, new AbortController().signal)
+      expect(() => assertPairedHistory(out1)).not.toThrow()
+      expect(service.getLastStats()?.compactedToolResults).toBe(1)
+
+      // 新增第 4 步小型输出：应用已冻结 L1 后总字节仍 < 5_000B -> 严禁再折 b2，前面所有消息必须 100% 字节级一致（保 KV Cache！）
+      const step4: Message[] = [
+        ...step3,
+        ...makeToolTurn('b4', 'list_dir', 'src', 'src/index.ts'),
+      ]
+      const out2 = await service.assemble({ systemPrompt: 'SYS', messages: step4 }, new AbortController().signal)
+      expect(() => assertPairedHistory(out2)).not.toThrow()
+      expect(service.getLastStats()?.compactedToolResults).toBe(1)
+      expect(JSON.stringify(out2.slice(0, out1.length))).toBe(JSON.stringify(out1))
+    } finally {
+      await fiber.dispose()
+    }
+  })
+
+  it('exempts read_skill workflow instructions from L1 micro-compaction so loaded skills are never forgotten', async () => {
+    const root = new Context()
+    const fiber = root.use(ManagedContext, {
+      l1TriggerBytes: 3_000,
+      l1KeepRecentNoiseTurns: 1,
+      l1KeepRecentToolTurns: 1,
+      l1MinFoldBytes: 400,
+      l2TriggerBytes: 60_000,
+      maxBytes: 128_000,
+    })
+    const service = await fiber
+
+    try {
+      const messages: Message[] = [
+        { role: 'user', content: '使用 loctek-commit 提交' },
+        ...makeToolTurn('sk1', 'read_skill', 'loctek-commit', `KEEP_SKILL_WORKFLOW\n${'s'.repeat(2_000)}`),
+        ...makeToolTurn('b1', 'bash', 'git status', `NOISY_BASH_OUTPUT\n${'b'.repeat(2_000)}`),
+        ...makeToolTurn('b2', 'list_dir', '.changes', 'intents/'),
+      ]
+
+      const assembled = await service.assemble({ systemPrompt: 'SYS', messages }, new AbortController().signal)
+      expect(() => assertPairedHistory(assembled)).not.toThrow()
+      const toolMsgs = assembled.filter((m): m is Extract<Message, { role: 'tool' }> => m.role === 'tool')
+      // bash 旧噪声被折叠，但 read_skill 工作流说明必须完整保留
+      expect(toolMsgs[0]!.result.output).toContain('KEEP_SKILL_WORKFLOW')
+      expect(toolMsgs[0]!.result.output).not.toContain('[L1 compacted')
+      expect(toolMsgs[1]!.result.output).toContain('[L1 compacted bash')
+    } finally {
+      await fiber.dispose()
+    }
+  })
 })

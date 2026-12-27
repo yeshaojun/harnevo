@@ -8,7 +8,7 @@
 
 import { Service, type Context } from 'cordis'
 import type { ContextInput, ContextPolicy, Message, ModelAdapter } from '../../kernel/index.js'
-import { assembleManagedContext, type StickyCompactionState } from './compactor.js'
+import { assembleManagedContext, type StickyCompactionState, type StickyL1State } from './compactor.js'
 import type { ContextSnapshotStats, ContextSummarizer, ManagedContextOptions } from './types.js'
 
 declare module 'cordis' {
@@ -94,6 +94,7 @@ export function createModelContextSummarizer(
 export class ManagedContext extends Service implements ContextPolicy {
   private readonly summaryCache = new Map<string, string>()
   private readonly stickyRef: { current?: StickyCompactionState } = {}
+  private readonly stickyL1Ref: { current?: StickyL1State } = {}
   private lastStats: ContextSnapshotStats | undefined
 
   constructor(ctx: Context, private readonly options: ManagedContextOptions = {}) {
@@ -101,6 +102,7 @@ export class ManagedContext extends Service implements ContextPolicy {
     ctx.effect(() => () => {
       this.summaryCache.clear()
       this.stickyRef.current = undefined
+      this.stickyL1Ref.current = undefined
       this.lastStats = undefined
     }, 'context-managed:cleanup')
   }
@@ -114,9 +116,10 @@ export class ManagedContext extends Service implements ContextPolicy {
   clearCache(): void {
     this.summaryCache.clear()
     this.stickyRef.current = undefined
+    this.stickyL1Ref.current = undefined
   }
 
-  /** 组装本次入模上下文：按分工具 L1 微压缩 → 粘性 L2 语义摘要/降级 → 硬上限兜底顺序执行。 */
+  /** 组装本次入模上下文：按分工具粘性 L1 微压缩 → 粘性 L2 语义摘要/降级 → 硬上限兜底顺序执行。 */
   async assemble(input: ContextInput, signal: AbortSignal): Promise<readonly Message[]> {
     const { messages, stats } = await assembleManagedContext(
       input,
@@ -124,6 +127,7 @@ export class ManagedContext extends Service implements ContextPolicy {
       this.options,
       this.summaryCache,
       this.stickyRef,
+      this.stickyL1Ref,
     )
     this.lastStats = stats
     this.options.onSnapshot?.(stats)

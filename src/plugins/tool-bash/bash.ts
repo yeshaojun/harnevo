@@ -111,11 +111,12 @@ function validateBashArgs(defaultTimeoutMs: number) {
         typeof args.timeoutMs !== 'number' ||
         !Number.isSafeInteger(args.timeoutMs) ||
         args.timeoutMs < MIN_TIMEOUT_MS ||
-        args.timeoutMs > MAX_TIMEOUT_MS
+        args.timeoutMs > 3_600_000
       ) {
         return { ok: false, code: 'invalid_arguments', message: `timeoutMs 必须为 ${MIN_TIMEOUT_MS}–${MAX_TIMEOUT_MS} 的整数` }
       }
-      timeoutMs = args.timeoutMs
+      // Why: 模型运行大型测试/构建时常传入 180000/300000ms；自动钳制到安全上限避免白烧一整步重调。
+      timeoutMs = Math.min(args.timeoutMs, MAX_TIMEOUT_MS)
     }
 
     return { ok: true, data: { command: args.command.trim(), cwd, timeoutMs } }
@@ -153,7 +154,7 @@ export function createBashTool(options: BashToolOptions): ToolSpec<BashArgs> {
         properties: {
           command: { type: 'string', description: '待执行的单条或复合 Shell 命令。' },
           cwd: { type: 'string', description: '可选，工作区内的相对子目录，默认工作区根目录。' },
-          timeoutMs: { type: 'integer', minimum: MIN_TIMEOUT_MS, maximum: MAX_TIMEOUT_MS, description: '可选，命令超时毫秒数（默认 30000）。' },
+          timeoutMs: { type: 'integer', minimum: MIN_TIMEOUT_MS, maximum: MAX_TIMEOUT_MS, description: '可选，命令超时毫秒数（默认 30000，最大 120000，超出上限将自动钳制）。' },
         },
         required: ['command'],
         additionalProperties: false,

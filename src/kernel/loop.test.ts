@@ -7,7 +7,9 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  aggregateModelUsage,
   runLoop,
+  summarizeTokenUsage,
   type LoopOptions,
   type LoopPorts,
   type LoopTraceRecord,
@@ -470,7 +472,10 @@ describe('kernel/loop · minimal contracts', () => {
     expect(resSteps).toMatchObject({ stopReason: 'completed', output: '基于已读取内容完成收尾总结。' })
     expect(hSteps.requests[0]?.tools).toHaveLength(1)
     expect(hSteps.requests[1]?.tools).toEqual([])
-    expect(hSteps.requests[1]?.messages[0]?.role === 'system' ? hSteps.requests[1].messages[0].content : '').toContain('[运行收尾提醒]')
+    // System Prompt（messages[0]）必须保持字节级稳定以保护 KV Prompt Cache；收尾提醒尾插在最后一条 user 消息
+    expect(hSteps.requests[1]?.messages[0]).toEqual(hSteps.requests[0]?.messages[0])
+    const wrapReminder = hSteps.requests[1]?.messages.at(-1)
+    expect(wrapReminder?.role === 'user' ? wrapReminder.content : '').toContain('[运行收尾提醒]')
 
     // 2. Token 累计达到 85% 预警线提前进入无工具优雅收尾
     const hBudget = harness([
@@ -529,5 +534,71 @@ describe('kernel/loop · minimal contracts', () => {
       .filter((m): m is Extract<typeof m, { role: 'tool' }> => m.role === 'tool')
       .map(m => m.result.callId)
     expect(toolOrder).toEqual(['r1', 'r2', 'w1', 'r3', 'r4'])
+  })
+
+  it('aggregates cachedInputTokens and cacheCreationInputTokens across steps and summarizes hit rate accurately', async () => {
+    const h = harness([
+      {
+        ...toolRequest(),
+        usage: { inputTokens: 1_000, outputTokens: 100, cachedInputTokens: 400, cacheCreationInputTokens: 200 },
+      },
+      {
+        ...answer('完成'),
+        usage: { inputTokens: 1_500, outputTokens: 150, cachedInputTokens: 1_100 },
+      },
+    ])
+    const res = await runLoop('测试缓存累计', h.ports, options)
+    expect(res.stopReason).toBe('completed')
+    expect(res.usage).toEqual({
+      inputTokens: 2_500,
+      outputTokens: 250,
+      cachedInputTokens: 1_500,
+      cacheCreationInputTokens: 200,
+    })
+
+    const combined = aggregateModelUsage([
+      res.usage,
+      { inputTokens: 500, outputTokens: 50, cachedInputTokens: 0 },
+      undefined,
+    ])
+    const summary = summarizeTokenUsage(combined)
+    expect(summary).toEqual({
+      inputTokens: 3_000,
+      outputTokens: 300,
+      totalTokens: 3_300,
+      cachedInputTokens: 1_500,
+      uncachedInputTokens: 1_500,
+      cacheCreationInputTokens: 200,
+      cacheHitRate: 0.5,
+    })
+  })
+
+  it('rejects leaked DSML/XML pseudo tool-call markup instead of returning completed', async () => {
+    const leaked = '\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="bash"><｜DSML｜ parameter name="command">ls</｜DSML｜ parameter></｜DSML｜ invoke>\n</｜DSML｜ calls>'
+    const h = harness([toolRequest(), answer(leaked)])
+    const res = await runLoop('执行任务', h.ports, {
+      ...options,
+      gracefulWrapUp: true,
+      budget: { ...options.budget, maxSteps: 2 },
+    })
+    expect(res.stopReason).toBe('error')
+    expect(res.detail).toBe('model_markup_leak')
+    expect(res.output).toBe('')
+  })
+
+  it('triggers graceful wrap-up early enough to finish within maxTotalTokens without tripping budget_exceeded', async () => {
+    // 每步输入约 12k：第 1 步用 12k（剩 28k < 12k*2.1+3k = 28.2k）-> 第 2 步提前收尾，最终总计 25k <= 40k 体面 completed
+    const h = harness([
+      { ...toolRequest(), usage: { inputTokens: 12_000, outputTokens: 200 } },
+      { ...answer('提前一步优雅收尾，稳稳落在预算内。'), usage: { inputTokens: 12_000, outputTokens: 800 } },
+    ])
+    const res = await runLoop('长任务', h.ports, {
+      ...options,
+      gracefulWrapUp: true,
+      budget: { ...options.budget, maxSteps: 10, maxTotalTokens: 40_000, maxOutputTokens: 4_096 },
+    })
+    expect(res.stopReason).toBe('completed')
+    expect(res.output).toContain('提前一步优雅收尾')
+    expect(h.requests[1]?.tools).toEqual([])
   })
 })

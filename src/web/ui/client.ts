@@ -58,6 +58,8 @@ export const workbenchClientScript = `(function () {
     grantsClearBtn: document.getElementById('grants-clear-btn'),
     statusDot: document.getElementById('status-dot'),
     statusText: document.getElementById('status-text'),
+    tokenBadge: document.getElementById('token-badge'),
+    skillsBadge: document.getElementById('skills-badge'),
     contextBadge: document.getElementById('context-badge'),
     thinkingBadge: document.getElementById('thinking-badge'),
     configBanner: document.getElementById('config-banner'),
@@ -133,9 +135,73 @@ export const workbenchClientScript = `(function () {
     return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
+  function computeCacheRate(usage) {
+    if (!usage || typeof usage.cachedInputTokens !== 'number') return null;
+    if (!usage.inputTokens || usage.inputTokens <= 0) return 0;
+    return Math.min(1, Math.max(0, usage.cachedInputTokens / usage.inputTokens));
+  }
+
+  function formatCompactCount(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n)) return '0';
+    if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
+    if (n >= 10000) return (n / 1000).toFixed(1) + 'k';
+    return n.toLocaleString();
+  }
+
   function formatTokens(usage) {
     if (!usage) return '未知';
-    return (usage.inputTokens + usage.outputTokens).toLocaleString() + ' tok';
+    const total = (usage.inputTokens || 0) + (usage.outputTokens || 0);
+    const parts = [total.toLocaleString() + ' tok'];
+    const rate = computeCacheRate(usage);
+    if (rate !== null) {
+      parts.push('缓存 ' + usage.cachedInputTokens.toLocaleString() + ' (' + (rate * 100).toFixed(1) + '%)');
+    }
+    if (typeof usage.cacheCreationInputTokens === 'number' && usage.cacheCreationInputTokens > 0) {
+      parts.push('写缓存 ' + usage.cacheCreationInputTokens.toLocaleString());
+    }
+    return parts.join(' · ');
+  }
+
+  function formatTokenTooltip(usage) {
+    if (!usage) return '暂无 Token 用量';
+    const total = (usage.inputTokens || 0) + (usage.outputTokens || 0);
+    const lines = [
+      '总计: ' + total.toLocaleString() + ' tok',
+      '输入: ' + (usage.inputTokens || 0).toLocaleString() + ' / 输出: ' + (usage.outputTokens || 0).toLocaleString(),
+    ];
+    const rate = computeCacheRate(usage);
+    if (rate !== null) {
+      const uncached = Math.max(0, (usage.inputTokens || 0) - usage.cachedInputTokens);
+      lines.push(
+        '缓存命中: ' + usage.cachedInputTokens.toLocaleString() +
+        ' (' + (rate * 100).toFixed(1) + '%) · 未命中输入: ' + uncached.toLocaleString()
+      );
+    } else {
+      lines.push('缓存命中: 当前模型/网关未返回');
+    }
+    if (typeof usage.cacheCreationInputTokens === 'number') {
+      lines.push('缓存写入: ' + usage.cacheCreationInputTokens.toLocaleString());
+    }
+    return lines.join(' | ');
+  }
+
+  function renderSessionTokenBadge() {
+    if (!els.tokenBadge) return;
+    const current =
+      (state.currentSessionId ? state.sessionCache.get(state.currentSessionId) : null) ||
+      (state.currentSessionId ? state.sessions.find((s) => s.id === state.currentSessionId) : null);
+    const usage = current && current.usage ? current.usage : null;
+    if (!usage) {
+      els.tokenBadge.style.display = 'none';
+      return;
+    }
+    const total = (usage.inputTokens || 0) + (usage.outputTokens || 0);
+    const rate = computeCacheRate(usage);
+    els.tokenBadge.textContent =
+      'Tok: ' + formatCompactCount(total) +
+      (rate !== null ? ' · 缓存 ' + (rate * 100).toFixed(0) + '%' : '');
+    els.tokenBadge.title = '当前会话累计 — ' + formatTokenTooltip(usage);
+    els.tokenBadge.style.display = 'inline-flex';
   }
 
   function stopReasonLabel(reason, detail) {
@@ -226,7 +292,21 @@ export const workbenchClientScript = `(function () {
         ? '就绪'
         : '需配置 .env';
 
+    if (els.skillsBadge) {
+      const skills = Array.isArray(info.skills) ? info.skills : [];
+      if (skills.length > 0) {
+        els.skillsBadge.textContent = 'Skills: ' + skills.length;
+        els.skillsBadge.title =
+          '已加载 ' + skills.length + ' 个技能（按需 read_skill 读取）：\\n' +
+          skills.map((s) => '• ' + s.name + ' [' + s.source + ']').join('\\n');
+        els.skillsBadge.style.display = 'inline-flex';
+      } else {
+        els.skillsBadge.style.display = 'none';
+      }
+    }
+
     if (els.contextBadge) {
+      renderSessionTokenBadge();
       const ctxStrategy = info.contextStrategy || 'managed';
       const cs = info.contextStats;
       if (cs && cs.savedBytes > 0) {
@@ -380,6 +460,7 @@ export const workbenchClientScript = `(function () {
   }
 
   function renderChat() {
+    renderSessionTokenBadge();
     const session = state.sessionCache.get(state.currentSessionId);
     const activeRun = state.info ? state.info.activeRun : null;
 
@@ -529,6 +610,13 @@ export const workbenchClientScript = `(function () {
       const tags = ['finish: ' + (resp.finishReason || 'unknown')];
       if (resp.usage) {
         tags.push('in: ' + resp.usage.inputTokens, 'out: ' + resp.usage.outputTokens);
+        const rate = computeCacheRate(resp.usage);
+        if (rate !== null) {
+          tags.push('cache-read: ' + resp.usage.cachedInputTokens + ' (' + (rate * 100).toFixed(1) + '%)');
+        }
+        if (typeof resp.usage.cacheCreationInputTokens === 'number' && resp.usage.cacheCreationInputTokens > 0) {
+          tags.push('cache-write: ' + resp.usage.cacheCreationInputTokens);
+        }
       } else {
         tags.push('usage: 未知');
       }
@@ -548,6 +636,15 @@ export const workbenchClientScript = `(function () {
         meta: typeof record.durationMs === 'number' ? formatDuration(record.durationMs) : formatShortTime(record.at),
         kindClass: res.status === 'success' ? 'kind-tool_result' : 'kind-error',
         tags: ['status: ' + (res.status || 'unknown'), res.rawOutput ? '含受限原始输出' : '未裁剪'],
+      };
+    }
+    if (record.type === 'hook_event') {
+      return {
+        label: 'HOOK EVENT',
+        brief: (record.hook || 'hook') + ' · ' + (record.phase || '') + ' -> ' + (record.action || ''),
+        meta: formatShortTime(record.at),
+        kindClass: record.action === 'hook_error' || record.action === 'abort' || record.action === 'force_wrap_up' ? 'kind-error' : 'kind-model_request',
+        tags: [record.phase || '', record.action || '', record.detail ? 'detail: ' + record.detail : ''].filter(Boolean),
       };
     }
     if (record.type === 'round_finished') {
@@ -603,13 +700,32 @@ export const workbenchClientScript = `(function () {
       ? '<div class="incomplete-notice">此轨迹缺少结束事件' + (s.malformedLines > 0 ? '或含 ' + s.malformedLines + ' 行截断记录' : '') + '，仅以只读方式标为「不完整」。</div>'
       : '';
 
+    const cacheRate = computeCacheRate(s.usage);
+    const tokenMainValue = s.usage
+      ? ((s.usage.inputTokens + s.usage.outputTokens).toLocaleString() + ' tok')
+      : '未知';
+    const tokenSubMeta = s.usage
+      ? ('in ' + s.usage.inputTokens.toLocaleString() + ' · out ' + s.usage.outputTokens.toLocaleString())
+      : '';
+    const cacheMainValue = cacheRate !== null
+      ? (s.usage.cachedInputTokens.toLocaleString() + ' (' + (cacheRate * 100).toFixed(1) + '%)')
+      : '未返回';
+    const cacheSubMeta = s.usage && cacheRate !== null
+      ? (
+          '未命中 ' + Math.max(0, s.usage.inputTokens - s.usage.cachedInputTokens).toLocaleString() +
+          (typeof s.usage.cacheCreationInputTokens === 'number' && s.usage.cacheCreationInputTokens > 0
+            ? ' · 写 ' + s.usage.cacheCreationInputTokens.toLocaleString()
+            : '')
+        )
+      : '';
+
     els.inspectorSummary.innerHTML =
       '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' + statusBadge + thinkingBadge + sourceBadge + '</div>' +
       '<div class="metric-grid">' +
-        '<div class="metric-box"><div class="metric-label">模型步数</div><div class="metric-value">' + s.stepCount + '</div></div>' +
-        '<div class="metric-box"><div class="metric-label">工具调用</div><div class="metric-value">' + s.toolCallCount + '</div></div>' +
+        '<div class="metric-box"><div class="metric-label">模型步数 / 工具</div><div class="metric-value">' + s.stepCount + ' / ' + s.toolCallCount + '</div></div>' +
         '<div class="metric-box"><div class="metric-label">总耗时</div><div class="metric-value">' + escapeHtml(formatDuration(s.durationMs)) + '</div></div>' +
-        '<div class="metric-box"><div class="metric-label">Token</div><div class="metric-value">' + escapeHtml(formatTokens(s.usage)) + '</div></div>' +
+        '<div class="metric-box" title="' + escapeHtml(formatTokenTooltip(s.usage)) + '"><div class="metric-label">Token 总量</div><div class="metric-value">' + escapeHtml(tokenMainValue) + '</div>' + (tokenSubMeta ? '<div class="metric-sub" style="font-size:11px;color:var(--text-muted);margin-top:2px;">' + escapeHtml(tokenSubMeta) + '</div>' : '') + '</div>' +
+        '<div class="metric-box" title="' + escapeHtml(formatTokenTooltip(s.usage)) + '"><div class="metric-label">缓存命中</div><div class="metric-value">' + escapeHtml(cacheMainValue) + '</div>' + (cacheSubMeta ? '<div class="metric-sub" style="font-size:11px;color:var(--text-muted);margin-top:2px;">' + escapeHtml(cacheSubMeta) + '</div>' : '') + '</div>' +
       '</div>' +
       incompleteHtml;
 

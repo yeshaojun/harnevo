@@ -249,7 +249,15 @@ export const evalClientSource = `
                 '<span>' + escapeHtml(task.permissionMode ? ('perm:' + task.permissionMode) : ('mode:' + task.mode)) + '</span>' +
                 (task.tags || []).map((tag) => '<span>#' + escapeHtml(tag) + '</span>').join('') +
                 '<span>中位 ' + formatDuration(task.medianDurationMs) + '</span>' +
-                (typeof task.totalTokens === 'number' ? '<span>' + task.totalTokens.toLocaleString() + ' tok</span>' : '') +
+                (typeof task.totalTokens === 'number'
+                  ? '<span>' +
+                    task.totalTokens.toLocaleString() +
+                    ' tok' +
+                    (typeof task.cachedInputTokens === 'number'
+                      ? ' (缓存 ' + formatPct(task.cacheHitRate) + ')'
+                      : '') +
+                    '</span>'
+                  : '') +
               '</div>' +
             '</div>' +
             '<div class="eval-task-stats">' +
@@ -286,7 +294,7 @@ export const evalClientSource = `
           '<div class="eval-kpi-card"><div class="eval-kpi-label">pass@1（首次命中）</div><div class="eval-kpi-value">' + formatPct(k.passAt1) + '</div><div class="eval-kpi-sub">' + k.taskCount + ' 题 · ' + k.totalTrials + ' trials</div></div>' +
           '<div class="eval-kpi-card"><div class="eval-kpi-label">pass@k（至少 1 次成功）</div><div class="eval-kpi-value">' + formatPct(k.passAtK) + '</div><div class="eval-kpi-sub">k = ' + m.trialsPerTask + '</div></div>' +
           '<div class="eval-kpi-card"><div class="eval-kpi-label">pass^k（连续稳定通过）</div><div class="eval-kpi-value">' + formatPct(k.passPowerK) + '</div><div class="eval-kpi-sub">面向可靠性的严苛口径</div></div>' +
-          '<div class="eval-kpi-card"><div class="eval-kpi-label">综合平均分 / 资源</div><div class="eval-kpi-value">' + formatPct(k.averageScore) + '</div><div class="eval-kpi-sub">中位 ' + formatDuration(k.medianDurationMs) + ' · ' + (typeof k.totalTokens === 'number' ? k.totalTokens.toLocaleString() + ' tok' : 'tok 未知') + '</div></div>' +
+          '<div class="eval-kpi-card"><div class="eval-kpi-label">综合平均分 / 资源</div><div class="eval-kpi-value">' + formatPct(k.averageScore) + '</div><div class="eval-kpi-sub">中位 ' + formatDuration(k.medianDurationMs) + ' · ' + (typeof k.totalTokens === 'number' ? k.totalTokens.toLocaleString() + ' tok' : 'tok 未知') + (typeof k.cachedInputTokens === 'number' ? ' · 缓存 ' + k.cachedInputTokens.toLocaleString() + ' (' + formatPct(k.cacheHitRate) + ')' : '') + '</div></div>' +
         '</div>' +
 
         '<div class="eval-filter-bar">' +
@@ -340,7 +348,7 @@ export const evalClientSource = `
           '<div class="eval-kpi-card"><div class="eval-kpi-label">Δ pass@1</div><div class="eval-kpi-value ' + deltaClass(d.passAt1, false) + '">' + formatSignedPct(d.passAt1) + '</div><div class="eval-kpi-sub">' + escapeHtml(cmp.baseline.label) + ' → ' + escapeHtml(cmp.candidate.label) + '</div></div>' +
           '<div class="eval-kpi-card"><div class="eval-kpi-label">Δ pass^k（稳定性）</div><div class="eval-kpi-value ' + deltaClass(d.passPowerK, false) + '">' + formatSignedPct(d.passPowerK) + '</div><div class="eval-kpi-sub">连续 k 次全通过变化</div></div>' +
           '<div class="eval-kpi-card"><div class="eval-kpi-label">Δ 综合平均分</div><div class="eval-kpi-value ' + deltaClass(d.averageScore, false) + '">' + formatSignedPct(d.averageScore) + '</div><div class="eval-kpi-sub">含 Partial Credit 梯度</div></div>' +
-          '<div class="eval-kpi-card"><div class="eval-kpi-label">Δ 总 Token（越低越优）</div><div class="eval-kpi-value ' + deltaClass(d.totalTokens, true) + '">' + formatSignedNumber(d.totalTokens, ' tok') + '</div><div class="eval-kpi-sub">下降标绿 · 上升标红</div></div>' +
+          '<div class="eval-kpi-card"><div class="eval-kpi-label">Δ 总 Token（越低越优）</div><div class="eval-kpi-value ' + deltaClass(d.totalTokens, true) + '">' + formatSignedNumber(d.totalTokens, ' tok') + '</div><div class="eval-kpi-sub">' + (typeof d.cacheHitRate === 'number' ? 'Δ 缓存命中率 ' + formatSignedPct(d.cacheHitRate) : '下降标绿 · 上升标红') + '</div></div>' +
           '<div class="eval-kpi-card"><div class="eval-kpi-label">Δ 中位耗时（越快越优）</div><div class="eval-kpi-value ' + deltaClass(d.medianDurationMs, true) + '">' + formatSignedNumber(d.medianDurationMs, ' ms') + '</div><div class="eval-kpi-sub">中位数延迟对比</div></div>' +
         '</div>' +
 

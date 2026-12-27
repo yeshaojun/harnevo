@@ -9,7 +9,14 @@
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import type { HarnessRuntime, LoopResult, Message } from '../kernel/index.js'
+import {
+  aggregateModelUsage,
+  summarizeTokenUsage,
+  type HarnessRuntime,
+  type LoopResult,
+  type Message,
+  type ModelUsage,
+} from '../kernel/index.js'
 import type { ContextStrategy } from '../plugins/context-managed/index.js'
 import {
   formatPermissionModeLabel,
@@ -174,6 +181,10 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     writeOut(`  工作目录:  ${state.workspaceRoot}`)
     writeOut(`  权限模式:  ${formatPermissionModeLabel(effectivePermission)}${state.toolNames.length ? `（当前可见工具: ${state.toolNames.join(', ')}）` : ''}`)
     writeOut(`  上下文策:  ${state.contextStrategy ?? parsed.contextStrategy ?? 'managed'}（L1 微压缩 + L2 摘要 + 优雅收尾）`)
+    if (state.skills && state.skills.length > 0) {
+      const preview = state.skills.slice(0, 8).map(s => s.name).join(', ')
+      writeOut(`  已载技能:  ${state.skills.length} 个（${preview}${state.skills.length > 8 ? ` 等` : ''}）`)
+    }
     writeOut(`  运行状态:  ${state.runtimeReady ? '就绪（已加载工作区模型配置，可在页面顶部实时切换权限）' : `未就绪（${state.runtimeError ?? '缺少 .env'}）`}`)
     if (state.thinking) {
       writeOut(`  原生思考:  ${state.thinking}`)
@@ -225,6 +236,26 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     return 1
   }
 
+  const formatUsageLine = (usage: ModelUsage): string => {
+    const s = summarizeTokenUsage(usage)!
+    const parts = [
+      `total=${s.totalTokens}`,
+      `input=${s.inputTokens}`,
+      `output=${s.outputTokens}`,
+    ]
+    if (s.cachedInputTokens !== undefined && s.uncachedInputTokens !== undefined && s.cacheHitRate !== undefined) {
+      parts.push(
+        `cached=${s.cachedInputTokens}`,
+        `uncached=${s.uncachedInputTokens}`,
+        `cacheHit=${(s.cacheHitRate * 100).toFixed(1)}%`,
+      )
+    }
+    if (s.cacheCreationInputTokens !== undefined) {
+      parts.push(`cacheWrite=${s.cacheCreationInputTokens}`)
+    }
+    return `[usage] ${parts.join(' ')}`
+  }
+
   const showResult = (result: LoopResult) => {
     if (streamedInCurrentRun) {
       ;(deps.output ?? process.stdout).write('\n')
@@ -233,7 +264,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
       writeOut(result.output || '本次运行未生成最终回答。')
     }
     writeOut(`[meta] stopReason=${result.stopReason} durationMs=${result.durationMs}${result.detail ? ` detail=${result.detail}` : ''}`)
-    if (result.usage) writeOut(`[usage] inputTokens=${result.usage.inputTokens} outputTokens=${result.usage.outputTokens}`)
+    if (result.usage) writeOut(formatUsageLine(result.usage))
   }
 
   if (parsed.mode === 'run') {
@@ -344,8 +375,11 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     lastRoundId?: string
   } | null = null
 
+  const replMemoryUsages: ModelUsage[] = []
+
   const createFreshReplSession = () => {
     const now = new Date().toISOString()
+    replMemoryUsages.length = 0
     currentSession = {
       id: crypto.randomUUID(),
       title: '终端会话',
@@ -410,7 +444,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     }
   }
 
-  writeOut(`Harnevo 终端交互模式已启动（当前权限：${currentPermLabel}）。输入问题运行，/permission 切换权限，/sessions 续聊，/help 查看命令，/exit 或 Ctrl+C 退出。`)
+  writeOut(`Harnevo 终端交互模式已启动（当前权限：${currentPermLabel}）。输入问题运行，/skills 查看技能，/usage 查看 Token 与缓存统计，/permission 切换权限，/sessions 续聊，/help 查看命令，/exit 或 Ctrl+C 退出。`)
 
   const showPrompt = () => {
     if (isTty && !closed && !exitRequested && !interrupted) {
@@ -441,8 +475,51 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     }
     if (trimmed === '/help') {
       writeOut(
-        '可用交互命令：/help（帮助）、/permission [ask|auto-edit|full-auto]（切换权限）、/grants [clear]（会话授权）、/sessions（列出历史会话）、/resume <id|latest>（恢复续聊）、/new（新建会话）、/exit 或 /quit（退出）。',
+        '可用交互命令：/help（帮助）、/skills（列出已加载技能）、/usage（查看当前会话 Token 与缓存统计）、/permission [ask|auto-edit|full-auto]（切换权限）、/grants [clear]（会话授权）、/sessions（列出历史会话）、/resume <id|latest>（恢复续聊）、/new（新建会话）、/exit 或 /quit（退出）。',
       )
+      showPrompt()
+      return
+    }
+    if (trimmed === '/skills') {
+      if (!isUnifiedRuntime(runtime)) {
+        writeOut('当前运行时未启用 Skills 发现插件。')
+        showPrompt()
+        return
+      }
+      const list = runtime.skills
+      if (list.length === 0) {
+        writeOut('当前环境未发现可用 Skill（可放置于 .harnevo/skills、.agents/skills 或 ~/.agents/skills）。')
+      } else {
+        writeOut(`已发现 ${list.length} 个技能（模型可通过 read_skill 按需加载完整 SKILL.md）：`)
+        for (const s of list) {
+          writeOut(`  - ${s.name} [${s.source}]: ${s.description}`)
+        }
+      }
+      showPrompt()
+      return
+    }
+    if (trimmed === '/usage') {
+      const usages = currentSession
+        ? currentSession.turns.map(t => t.usage)
+        : replMemoryUsages
+      const total = aggregateModelUsage(usages)
+      if (!total) {
+        writeOut('当前会话暂无可用 Token 用量统计。')
+      } else {
+        const s = summarizeTokenUsage(total)!
+        const roundCount = usages.filter(Boolean).length
+        const cacheSummary =
+          s.cachedInputTokens !== undefined && s.uncachedInputTokens !== undefined && s.cacheHitRate !== undefined
+            ? ` | 缓存命中: ${s.cachedInputTokens.toLocaleString()} (${(s.cacheHitRate * 100).toFixed(1)}%) · 未命中输入: ${s.uncachedInputTokens.toLocaleString()}`
+            : ' | 缓存明细: 当前网关未返回'
+        const cacheWriteSummary =
+          s.cacheCreationInputTokens !== undefined
+            ? ` · 缓存写入: ${s.cacheCreationInputTokens.toLocaleString()}`
+            : ''
+        writeOut(
+          `当前会话累计用量（${roundCount} 轮）：总计 ${s.totalTokens.toLocaleString()} tok（输入 ${s.inputTokens.toLocaleString()} / 输出 ${s.outputTokens.toLocaleString()}）${cacheSummary}${cacheWriteSummary}`,
+        )
+      }
       showPrompt()
       return
     }
@@ -572,6 +649,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
       await persistReplSession()
     } else {
       result = await runtime.run(trimmed, activeController.signal)
+      if (result.usage) replMemoryUsages.push(result.usage)
     }
     showResult(result)
     showPrompt()

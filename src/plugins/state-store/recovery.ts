@@ -12,7 +12,7 @@ import type { LoopTraceRecord, ToolCall } from '../../kernel/index.js'
 import type { TurnRecoveryInfo, UnverifiedSideEffect } from './types.js'
 
 /** 明确零副作用的只读工具白名单；凡不在此列的未结算/unknown 调用一律保守视作存在未核实副作用（Fail-Closed）。 */
-const READ_ONLY_TOOL_NAMES = new Set(['read_file', 'list_dir', 'glob', 'grep'])
+const READ_ONLY_TOOL_NAMES = new Set(['read_file', 'list_dir', 'glob', 'grep', 'read_artifact', 'read_skill'])
 
 /** 从工具入参提取脱敏简短目标提示。 */
 function extractCallTarget(call: ToolCall): string | undefined {
