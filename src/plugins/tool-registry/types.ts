@@ -6,7 +6,7 @@
  * 边界与依赖方向：仅依赖 `kernel` 公开类型出口，不依赖具体工具实现、模型 SDK 或交互界面。
  */
 
-import type { ToolCall, ToolDefinition, ToolResult } from '../../kernel/index.js'
+import type { ToolCall, ToolDefinition, ToolExecuteOptions, ToolResult } from '../../kernel/index.js'
 
 /** 工具副作用分类（与 AGENTS.md §5 及未来并发/审批策略对齐）。 */
 export type ToolSideEffect = 'read_only' | 'write' | 'exec'
@@ -32,6 +32,11 @@ export interface ToolExecutionContext {
   readonly maxOutputBytes: number
   /** 统一文本脱敏函数，用于隐藏已知凭证。 */
   readonly redactText: (text: string) => string
+  /**
+   * 可选暂停单工具执行超时计时器的回调（由内核下发；供权限审批等人工等待阶段使用）。
+   * 未提供时中间件应降级为直接使用 `signal`。
+   */
+  readonly runWithoutToolTimeout?: ToolExecuteOptions['runWithoutToolTimeout']
 }
 
 /**

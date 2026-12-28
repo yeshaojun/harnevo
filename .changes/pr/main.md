@@ -1,43 +1,27 @@
 ## Why
 
-1) 此前工作台仅绑定启动时的单一 cwd，切到外部业务仓库需重启、缺少 .env 配置回退且容易污染外部仓库 Git；2) 真实跨项目编码轨迹 #4c6c5861 与 #c81b3aac 暴露出 finishReason=length 无自愈、.env.example 与 curl|python3 -c 误拦，以及测试期遗留的 48KB/72KB 压缩水位过早击穿 KV Cache 与缓存 1:1 扣干预算的问题。
+真实运行轨迹 #7f9e9f12 暴露两条连锁缺陷：1) loop.ts 的 toolTimeoutMs(90s) 包裹整个 ports.tools.execute()，将人类点击权限审批的等待时间误算进工具执行超时并返回裸 tool_timeout(status=unknown)，误导模型认为大文件写入超时而被迫拆分 25 步小块写入；2) write_file(append=true) 在模型参数无首尾换行时纯字节拼接且无边界预览，导致 5 个测试文件在分块边界粘连并产生 67 个语法错误。
 
 ## What Changed
 
-1) 新增 plugins/project-registry（原子持久化 ~/.harnevo/projects.json、系统高危目录硬拦截、外部项目隔离 runs 存储 vs 已有本地 runs 兼容、无进程 Git 分支探测、受控目录浏览与 macOS 原生文件夹弹窗）；2) loadConfig 支持分层回退（进程 env > 项目 .env > ~/.harnevo/.env > 启动目录 .env）；3) Web 新增 /api/projects* 与 /api/fs/browse 接口、顶栏项目切换器弹窗及 project_switched SSE（切项目必先 dispose 旧 Runtime、清空授权并回落 ask），CLI 全命令支持 --workspace/-C 与 REPL /project；4) 内核新增可选 recoverOnTruncation（finishReason=length 自动提档输出上限并尾插分块提醒自愈 1 次）与 cacheTokenBudgetWeight（unified 默认 0.1 按等效计费折算缓存命中）；5) 按百万上下文升级水位（L1=1MiB / L2=2MiB / Max=3.5MiB / 请求体 4MiB）与编码预算（48 步 / 1M 等效 tok / 10min / 16384 输出）；6) workspace-guard 放行公开 .env.example/.sample/.template，safety-middleware 精准区分远程脚本执行与 python3 -c / node -e 数据解析。
+1) 内核（src/kernel/limits.ts、loop-types.ts、loop.ts、index.ts）：新增 pausableDeadline 与向后兼容的可选 ToolExecuteOptions.runWithoutToolTimeout，允许在人工审批等待期间暂停单工具倒计时，同时保持对 run.signal（用户取消/整轮 maxDurationMs）的即时响应；2) 工具注册表（src/plugins/tool-registry/）：向 ToolExecutionContext 透传 runWithoutToolTimeout；3) 权限控制器（src/plugins/permission/）：审批等待经由 runWithoutToolTimeout 执行，新增可选 approvalTimeoutMs 独立超时配置，超时/旧路径审批超时返回 status=not_executed 与明确的 permission_denied[approval_timeout] 提示，告知模型工具未执行且与文件大小/性能无关；4) write_file 工具（src/plugins/tool-write-file/）：append=true 且目标非空文本文件首尾均无换行时通过 O_NOFOLLOW 安全读取并按原文件 LF/CRLF 风格自动补换行（计入 maxWriteBytes），回显拼接处前后各 2 行带行号预览与 autoNewline 标记，并更新工具描述提示常规文件应整文件一次写入；5) 补充 3 组端到端与单元测试及 session note。
 
 ## Files Changed
 
 ```
-A	.changes/session-notes/2026-12-27-project-workspace-management.md
-M	src/cli/args.ts
-M	src/cli/cli.test.ts
-M	src/cli/runner.ts
+A	.changes/session-notes/2026-12-28-approval-timeout-and-write-append.md
+M	src/kernel/index.ts
+M	src/kernel/limits.ts
 M	src/kernel/loop-types.ts
 M	src/kernel/loop.test.ts
 M	src/kernel/loop.ts
-M	src/plugins/context-managed/compactor.ts
-M	src/plugins/context-managed/types.ts
-M	src/plugins/model-openai-chat/index.ts
-A	src/plugins/project-registry/index.ts
-A	src/plugins/project-registry/picker.ts
-A	src/plugins/project-registry/project-registry.test.ts
-A	src/plugins/project-registry/store.ts
-A	src/plugins/project-registry/types.ts
-A	src/plugins/project-registry/validator.ts
-M	src/plugins/skills/skills.test.ts
-M	src/plugins/tool-bash/safety-middleware.ts
-M	src/plugins/tool-bash/tool-bash.test.ts
-M	src/plugins/tool-registry/workspace-guard.ts
-M	src/recipes/read-only/config.ts
-M	src/recipes/unified/index.ts
-M	src/web/server.ts
-M	src/web/session-manager.ts
-M	src/web/types.ts
-M	src/web/ui/client.ts
-M	src/web/ui/html.ts
-M	src/web/ui/styles.ts
-M	src/web/web.test.ts
+M	src/plugins/permission/controller.ts
+M	src/plugins/permission/permission.test.ts
+M	src/plugins/permission/types.ts
+M	src/plugins/tool-registry/registry.ts
+M	src/plugins/tool-registry/types.ts
+M	src/plugins/tool-write-file/tool-write-file.test.ts
+M	src/plugins/tool-write-file/write-file.ts
 ```
 
 ## Related Issues
@@ -54,11 +38,11 @@ TODO
 
 ## Validation
 
-corepack pnpm@8.15.9 typecheck 通过；corepack pnpm@8.15.9 test 26 文件 144/144 通过；corepack pnpm@8.15.9 build 通过；node tools/loctek/match-checks.mjs(CHK-001 4 项保留) 与 git diff --check 通过。
+npm run typecheck 通过；npm test 26 文件 147/147 通过（含 loop/permission/tool-write-file 新增回归测试）；npm run build 通过；node tools/loctek/match-checks.mjs 与 git diff --cached --check 通过。
 
 ## Risks
 
-默认水位按 1M 上下文调高（若后续改用 128K 小窗口模型需通过 contextOptions 收紧 L1/L2 阈值）；外部项目隔离存储位于 ~/.harnevo/projects/<hash>/runs/；macOS 原生文件夹弹窗依赖 osascript，非 macOS 平台平滑降级为内置目录浏览器；保持 .env/.env.local/.env.production、系统高危目录、recipes/read-only、context-basic 与 CHK-001 零破坏。
+涉及内核超时控制（src/kernel/limits.ts、loop.ts）与权限审批路径（src/plugins/permission/controller.ts）：必须保留 run.signal 用户取消与整轮 maxDurationMs 底线（暂停期间不得悬挂）、审批超时/拒绝必须 Fail-Closed 返回 not_executed 且绝不调用 next()；write_file(append=true) 定位于代码/文本按行分块追加，若需纯字节无换行拼接应使用 edit_file 或整文件写入；所有新增字段均可选，回滚本提交即可恢复原行为。
 
 ## Rollback Plan
 
@@ -66,4 +50,4 @@ TODO
 
 ## Loctek Records
 
-- Intent: .changes/intents/main/2026-12-27T13-59-46-835Z-intent.md
+- Intent: .changes/intents/main/2026-12-28T02-50-31-048Z-intent.md

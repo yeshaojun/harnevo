@@ -16,7 +16,7 @@ import {
   type ToolCall,
   type ToolResult,
 } from './loop-types.js'
-import { abortFault, assertPairedHistory, deadline, interruptible, limitText, LoopFault } from './limits.js'
+import { abortFault, assertPairedHistory, deadline, interruptible, limitText, LoopFault, pausableDeadline } from './limits.js'
 
 const DEFAULT_MAX_TOOL_CONCURRENCY = 6
 
@@ -527,10 +527,22 @@ export async function runLoop(
 
         const toolStart = performance.now()
         activeCalls.add(call)
-        const tool = deadline(run.signal, options.budget.toolTimeoutMs, 'tool_timeout')
+        const tool = pausableDeadline(run.signal, options.budget.toolTimeoutMs, 'tool_timeout')
+        // Why: 人工审批等交互等待属于外部人机协作而非工具执行卡死；允许暂停单工具计时但保持 run.signal 即时可取消。
+        const runWithoutToolTimeout = async <T>(work: (runSignal: AbortSignal) => Promise<T>): Promise<T> => {
+          tool.pause()
+          try {
+            return await interruptible(() => work(run.signal), run.signal)
+          } finally {
+            tool.resume()
+          }
+        }
         let toolResult: ToolResult
         try {
-          toolResult = await interruptible(() => ports.tools.execute(call, tool.signal, options.budget.maxToolOutputBytes), tool.signal)
+          toolResult = await interruptible(
+            () => ports.tools.execute(call, tool.signal, options.budget.maxToolOutputBytes, { runWithoutToolTimeout }),
+            tool.signal,
+          )
         } catch (error) {
           if (run.signal.aborted) throw abortFault(run.signal)
           toolResult = { callId: call.id, status: error instanceof LoopFault ? 'unknown' : 'error', output: error instanceof Error ? error.message : 'tool_failed' }

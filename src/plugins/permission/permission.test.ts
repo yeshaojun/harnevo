@@ -7,6 +7,7 @@
 
 import { Context, type Component } from 'cordis'
 import { describe, expect, it, vi } from 'vitest'
+import { runLoop, type LoopPorts, type ModelResponse } from '../../kernel/index.js'
 import { createTextRedactor } from '../redaction/index.js'
 import { createBashSafetyPlugin } from '../tool-bash/index.js'
 import { ToolRegistry, type ToolSpec } from '../tool-registry/index.js'
@@ -260,5 +261,125 @@ describe('plugins/permission', () => {
     expect(execSpy).not.toHaveBeenCalled()
 
     await Promise.all([bashFiber.dispose(), permFiber.dispose(), safetyFiber.dispose(), regFiber.dispose()])
+  })
+
+  it('decouples human approval wait from kernel toolTimeoutMs and reports explicit approval_timeout without executing tool', async () => {
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+    const writeSpy = vi.fn(() => 'written-after-slow-approval')
+
+    // 1. 联调 runLoop + ToolRegistry + PermissionController：审批等 95ms > toolTimeoutMs(40ms) 仍成功写入
+    const controller = new PermissionController({
+      initialMode: 'ask',
+      approvalHandler: async () => {
+        await sleep(95)
+        return { decision: 'allow_once' }
+      },
+    })
+    const root = new Context()
+    const regFiber = root.use(ToolRegistry)
+    const registry = await regFiber
+    const permFiber = root.use(createPermissionPlugin(controller))
+    const toolFiber = root.use({
+      name: 'slow-approval-write',
+      inject: ['tools'],
+      apply(ctx) {
+        ctx.tools.register(makeTool('write_file', 'write', writeSpy))
+      },
+    })
+    await Promise.all([permFiber, toolFiber])
+
+    try {
+      const responses: ModelResponse[] = [
+        {
+          message: {
+            role: 'assistant',
+            content: '写入文件',
+            toolCalls: [{ id: 'tc-1', name: 'write_file', arguments: { path: 'a.py', content: 'x = 1' } }],
+          },
+          finishReason: 'tool_calls',
+          usage: { inputTokens: 100, outputTokens: 20 },
+        },
+        {
+          message: { role: 'assistant', content: '已完成写入', toolCalls: [] },
+          finishReason: 'stop',
+          usage: { inputTokens: 120, outputTokens: 15 },
+        },
+      ]
+      const ports: LoopPorts = {
+        model: {
+          modelId: 'mock',
+          thinkingModes: ['disabled'],
+          async prepare(request) {
+            return {
+              snapshot: { model: 'mock', ...request },
+              async invoke() {
+                return responses.shift()!
+              },
+            }
+          },
+        },
+        context: {
+          async assemble(input) {
+            return [{ role: 'system', content: input.systemPrompt }, ...input.messages]
+          },
+        },
+        tools: registry,
+        trace: { async append() {} },
+      }
+
+      const loopRes = await runLoop('写文件', ports, {
+        systemPrompt: 'test',
+        budget: {
+          maxSteps: 4,
+          maxDurationMs: 5_000,
+          modelTimeoutMs: 2_000,
+          toolTimeoutMs: 40,
+          maxOutputTokens: 256,
+          maxTotalTokens: 10_000,
+          maxToolOutputBytes: 4096,
+        },
+      })
+      expect(loopRes.stopReason).toBe('completed')
+      expect(loopRes.output).toBe('已完成写入')
+      expect(writeSpy).toHaveBeenCalledTimes(1)
+
+      // 2. 显式配置 approvalTimeoutMs 时，审批超时返回 not_executed 且清晰说明与文件大小/性能无关
+      const timeoutWriteSpy = vi.fn(() => 'should-not-run')
+      const timeoutController = new PermissionController({
+        initialMode: 'ask',
+        approvalTimeoutMs: 30,
+        approvalHandler: (_req, signal) =>
+          new Promise((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('timed_out')), { once: true })
+          }),
+      })
+      const root2 = new Context()
+      const regFiber2 = root2.use(ToolRegistry)
+      const registry2 = await regFiber2
+      const permFiber2 = root2.use(createPermissionPlugin(timeoutController))
+      const toolFiber2 = root2.use({
+        name: 'timeout-write',
+        inject: ['tools'],
+        apply(ctx) {
+          ctx.tools.register(makeTool('write_file', 'write', timeoutWriteSpy))
+        },
+      })
+      await Promise.all([permFiber2, toolFiber2])
+      try {
+        const res = await registry2.execute(
+          { id: 'tc-timeout', name: 'write_file', arguments: { path: 'big.py', content: 'pass' } },
+          new AbortController().signal,
+          4096,
+        )
+        expect(res.status).toBe('not_executed')
+        expect(res.output).toContain('permission_denied[approval_timeout]')
+        expect(res.output).toContain('尚未执行')
+        expect(timeoutWriteSpy).not.toHaveBeenCalled()
+      } finally {
+        await Promise.all([toolFiber2.dispose(), permFiber2.dispose(), regFiber2.dispose()])
+      }
+    } finally {
+      await Promise.all([toolFiber.dispose(), permFiber.dispose(), regFiber.dispose()])
+    }
   })
 })

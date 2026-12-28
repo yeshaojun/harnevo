@@ -79,6 +79,11 @@ export interface PermissionControllerOptions {
   readonly initialMode?: PermissionMode
   /** 可选人工审批处理器；省略时在需要审批的档位严格 Fail-Closed 拒绝。 */
   readonly approvalHandler?: ApprovalHandler
+  /**
+   * 可选人工审批独立等待上限（毫秒）；默认不设短超时，由用户手动点击或外层运行取消信号控制。
+   * 显式设置为正整数时，超时后将安全拒绝本次调用并向模型明确汇报工具尚未执行。
+   */
+  readonly approvalTimeoutMs?: number
   /** 权限切换时的可选观察回调。 */
   readonly onModeChange?: (mode: PermissionMode) => void
 }

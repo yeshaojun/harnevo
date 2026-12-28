@@ -8,7 +8,8 @@
 
 import type { Component, Context } from 'cordis'
 import { randomBytes } from 'node:crypto'
-import { appendFile, lstat, mkdir, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { appendFile, lstat, mkdir, open, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import {
   isPermittedWorkspacePath,
@@ -76,21 +77,82 @@ async function atomicWriteUtf8(targetPath: string, content: string): Promise<voi
   }
 }
 
+/** 安全读取已有普通文件全部字节（不跟随符号链接），用于 append 边界换行检测与拼接预览。 */
+async function readExistingBytesNoFollow(absolutePath: string, signal: AbortSignal): Promise<Buffer> {
+  const handle = await open(absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const st = await handle.stat()
+    const buf = Buffer.alloc(st.size)
+    let read = 0
+    while (read < buf.length) {
+      signal.throwIfAborted()
+      const chunk = await handle.read(buf, read, buf.length - read, read)
+      if (!chunk.bytesRead) break
+      read += chunk.bytesRead
+    }
+    return buf.subarray(0, read)
+  } finally {
+    await handle.close()
+  }
+}
+
+/** 构造 append 拼接处前后各 2 行的带行号预览，便于模型立即确认行边界是否粘连。 */
+function formatAppendBoundaryPreview(
+  existingText: string,
+  appendedPayload: string,
+  autoNewline: boolean,
+): { readonly joinLine: number; readonly preview: string } {
+  const existingNorm = existingText.replace(/\r\n/g, '\n')
+  const payloadNorm = appendedPayload.replace(/\r\n/g, '\n')
+  const combinedNorm = existingNorm + payloadNorm
+
+  let joinLine = 1
+  if (existingNorm.length > 0) {
+    const existingLineSlots = existingNorm.split('\n').length
+    if (existingNorm.endsWith('\n')) {
+      joinLine = existingLineSlots
+    } else if (autoNewline || payloadNorm.startsWith('\n')) {
+      joinLine = existingLineSlots + 1
+    } else {
+      joinLine = existingLineSlots
+    }
+  }
+
+  const rawLines = combinedNorm.split('\n')
+  // 若全文以单个换行符结尾，去掉末尾空槽以免行号预览多出一条空白尾行
+  const displayLines = rawLines.length > 1 && rawLines[rawLines.length - 1] === '' ? rawLines.slice(0, -1) : rawLines
+  const clampedJoin = Math.max(1, Math.min(displayLines.length, joinLine))
+  const startLine = Math.max(1, clampedJoin - 2)
+  const endLine = Math.min(displayLines.length, clampedJoin + 2)
+  const width = String(endLine).length
+  const preview = displayLines
+    .slice(startLine - 1, endLine)
+    .map((line, idx) => `${String(startLine + idx).padStart(width, ' ')} | ${line}`)
+    .join('\n')
+
+  return { joinLine: clampedJoin, preview }
+}
+
 /** 构造标准 `write_file` 工具规格。 */
 export function createWriteFileTool(options: WriteFileToolOptions): ToolSpec<WriteFileArgs> {
   const root = resolveWorkspaceRoot(options.workspaceRoot)
   const maxWriteBytes = options.maxWriteBytes ?? DEFAULT_MAX_WRITE_BYTES
+  const maxWriteKiB = Math.max(1, Math.round(maxWriteBytes / 1024))
 
   return {
     definition: {
       name: 'write_file',
-      description: '在工作区内创建新文件、原子覆写已有普通文本文件，或通过 append=true 分块追加大文件（自动创建父目录）。局部修改已有代码请优先使用 edit_file；禁止写入隐藏目录、工作区外或凭证文件。',
+      description: `在工作区内创建新文件、原子覆写已有普通文本文件，或通过 append=true 分块追加大文件（自动创建父目录）。单次支持最大 ${maxWriteKiB} KiB，常规源码/测试文件请一次性整文件写入，仅单次输出超长时再使用 append=true；局部修改已有代码请优先使用 edit_file；禁止写入隐藏目录、工作区外或凭证文件。`,
       inputSchema: {
         type: 'object',
         properties: {
           path: { type: 'string', description: '工作区相对文件路径，例如 src/utils/math.ts。' },
           content: { type: 'string', description: 'UTF-8 文本内容（覆写时为完整文件，append=true 时为追加片段）。' },
-          append: { type: 'boolean', description: '可选，是否追加至文件末尾（默认 false）；写超大文件时可分块创建后追加。' },
+          append: {
+            type: 'boolean',
+            description:
+              '可选，是否追加至文件末尾（默认 false）；仅写超大文件时分块使用。已有文件末尾与新片段开头均无换行时会自动补一个换行以防行粘连，并返回拼接边界预览。',
+          },
         },
         required: ['path', 'content'],
         additionalProperties: false,
@@ -129,6 +191,38 @@ export function createWriteFileTool(options: WriteFileToolOptions): ToolSpec<Wri
         return fail(`content_too_large: 追加后总大小将超过 ${maxWriteBytes} 字节上限`)
       }
 
+      let existingText: string | undefined
+      let isBinaryExisting = false
+      let payload = args.content
+      let autoNewline = false
+
+      if (args.append && existed) {
+        try {
+          const existingBuf = await readExistingBytesNoFollow(checked.absolutePath, context.signal)
+          isBinaryExisting = existingBuf.subarray(0, Math.min(existingBuf.length, 8192)).includes(0)
+          if (!isBinaryExisting) {
+            existingText = existingBuf.toString('utf8')
+            // Why: 实测轨迹 #7f9e9f12 中模型/代理多次发出首尾无换行的 append 片段，
+            // 直接字节拼接会导致代码行粘连（如 `import xdef test_()`）；非空文本边界默认补换行兜底。
+            const existingEndsWithNl = existingText.endsWith('\n') || existingText.endsWith('\r')
+            const incomingStartsWithNl = args.content.startsWith('\n') || args.content.startsWith('\r')
+            if (existingText.length > 0 && args.content.length > 0 && !existingEndsWithNl && !incomingStartsWithNl) {
+              const newlineSeq = existingText.includes('\r\n') ? '\r\n' : '\n'
+              payload = newlineSeq + args.content
+              autoNewline = true
+            }
+          }
+        } catch {
+          context.signal.throwIfAborted()
+          return fail('file_write_failed')
+        }
+      }
+
+      const writeBytes = Buffer.byteLength(payload, 'utf8')
+      if (args.append && existingSize + writeBytes > maxWriteBytes) {
+        return fail(`content_too_large: 追加后总大小将超过 ${maxWriteBytes} 字节上限`)
+      }
+
       context.signal.throwIfAborted()
       try {
         const parentDir = dirname(checked.absolutePath)
@@ -141,16 +235,24 @@ export function createWriteFileTool(options: WriteFileToolOptions): ToolSpec<Wri
         context.signal.throwIfAborted()
 
         if (args.append && existed) {
-          await appendFile(checked.absolutePath, args.content, 'utf8')
+          await appendFile(checked.absolutePath, payload, 'utf8')
         } else {
-          await atomicWriteUtf8(checked.absolutePath, args.content)
+          await atomicWriteUtf8(checked.absolutePath, payload)
         }
 
         const lines = args.content.length === 0 ? 0 : args.content.replace(/\r\n/g, '\n').split('\n').length
         const action = args.append && existed ? 'appended' : existed ? 'overwritten' : 'created'
+        if (args.append && existed && existingText !== undefined && !isBinaryExisting) {
+          const autoNote = autoNewline ? ', autoNewline=true' : ''
+          const { joinLine, preview } = formatAppendBoundaryPreview(existingText, payload, autoNewline)
+          return {
+            status: 'success',
+            output: `wrote ${checked.relativePath} (${writeBytes} bytes, ${lines} lines, ${action}${autoNote}, join around line ${joinLine})\n${preview}`,
+          }
+        }
         return {
           status: 'success',
-          output: `wrote ${checked.relativePath} (${incomingBytes} bytes, ${lines} lines, ${action})`,
+          output: `wrote ${checked.relativePath} (${writeBytes} bytes, ${lines} lines, ${action})`,
         }
       } catch {
         context.signal.throwIfAborted()

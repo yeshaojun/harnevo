@@ -110,4 +110,78 @@ describe('plugins/tool-write-file', () => {
       await registryFiber.dispose()
     }
   })
+
+  it('auto-inserts a line break on append=true when both sides lack newline and returns a boundary preview', async () => {
+    const ctx = new Context()
+    const registryFiber = ctx.use(ToolRegistry)
+    const registry = await registryFiber
+    const writeFiber = ctx.use(createWriteFilePlugin({ workspaceRoot: rootDir, maxWriteBytes: 4096 }))
+    await writeFiber
+
+    try {
+      // 1. 复现轨迹 #7f9e9f12：首尾均无换行的连续 append 不再粘连成 resolve_statusdef
+      await registry.execute(
+        {
+          id: 'a1',
+          name: 'write_file',
+          arguments: { path: 'tests/test_bars.py', content: 'import pytest\nfrom mod import resolve_status' },
+        },
+        new AbortController().signal,
+        4096,
+      )
+      const gluedAvoided = await registry.execute(
+        {
+          id: 'a2',
+          name: 'write_file',
+          arguments: {
+            path: 'tests/test_bars.py',
+            content: 'def test_ok():\n    assert True',
+            append: true,
+          },
+        },
+        new AbortController().signal,
+        4096,
+      )
+      expect(gluedAvoided.status).toBe('success')
+      expect(gluedAvoided.output).toContain('autoNewline=true')
+      expect(gluedAvoided.output).toContain('join around line 3')
+      expect(gluedAvoided.output).toContain('2 | from mod import resolve_status')
+      expect(gluedAvoided.output).toContain('3 | def test_ok():')
+      expect(await readFile(join(rootDir, 'tests/test_bars.py'), 'utf8')).toBe(
+        'import pytest\nfrom mod import resolve_status\ndef test_ok():\n    assert True',
+      )
+
+      // 2. 原文件已有尾换行时，不重复插入多余空行
+      await registry.execute(
+        { id: 'a3', name: 'write_file', arguments: { path: 'tests/with_nl.py', content: 'a = 1\n' } },
+        new AbortController().signal,
+        4096,
+      )
+      const noDupNl = await registry.execute(
+        { id: 'a4', name: 'write_file', arguments: { path: 'tests/with_nl.py', content: 'b = 2\n', append: true } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(noDupNl.status).toBe('success')
+      expect(noDupNl.output).not.toContain('autoNewline=true')
+      expect(await readFile(join(rootDir, 'tests/with_nl.py'), 'utf8')).toBe('a = 1\nb = 2\n')
+
+      // 3. 原文件使用 CRLF 时自动补 \r\n 保持换行风格一致
+      await registry.execute(
+        { id: 'a5', name: 'write_file', arguments: { path: 'tests/crlf.txt', content: 'line1\r\nline2' } },
+        new AbortController().signal,
+        4096,
+      )
+      const crlfAppend = await registry.execute(
+        { id: 'a6', name: 'write_file', arguments: { path: 'tests/crlf.txt', content: 'line3', append: true } },
+        new AbortController().signal,
+        4096,
+      )
+      expect(crlfAppend.status).toBe('success')
+      expect(crlfAppend.output).toContain('autoNewline=true')
+      expect(await readFile(join(rootDir, 'tests/crlf.txt'), 'utf8')).toBe('line1\r\nline2\r\nline3')
+    } finally {
+      await registryFiber.dispose()
+    }
+  })
 })

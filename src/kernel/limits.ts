@@ -26,6 +26,78 @@ export function deadline(parent: AbortSignal | undefined, ms: number, detail: st
   }
 }
 
+/**
+ * 可暂停的超时作用域：允许在等待外部人工确认（如权限审批）期间暂停单步执行倒计时，
+ * 同时始终保持对父取消信号（run.signal）的即时响应，绝不绕过运行级取消或总时长底线。
+ */
+export function pausableDeadline(
+  parent: AbortSignal | undefined,
+  ms: number,
+  detail: string,
+): { signal: AbortSignal; pause(): void; resume(): void; dispose(): void } {
+  const controller = new AbortController()
+  const cancel = () => controller.abort(parent ? abortFault(parent) : undefined)
+  parent?.addEventListener('abort', cancel, { once: true })
+
+  let remainingMs = ms
+  let startedAt = performance.now()
+  let pauseDepth = 0
+  let disposed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const arm = () => {
+    if (disposed || controller.signal.aborted) return
+    if (remainingMs <= 0) {
+      controller.abort(new LoopFault('timeout', detail))
+      return
+    }
+    startedAt = performance.now()
+    timer = setTimeout(() => {
+      timer = undefined
+      remainingMs = 0
+      controller.abort(new LoopFault('timeout', detail))
+    }, Math.ceil(remainingMs))
+  }
+
+  if (parent?.aborted) {
+    cancel()
+  } else {
+    arm()
+  }
+
+  return {
+    signal: controller.signal,
+    pause() {
+      if (disposed || controller.signal.aborted) return
+      if (pauseDepth === 0 && timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+        remainingMs = Math.max(0, remainingMs - (performance.now() - startedAt))
+      }
+      pauseDepth += 1
+    },
+    resume() {
+      if (pauseDepth === 0) return
+      pauseDepth -= 1
+      if (pauseDepth === 0 && !disposed && !controller.signal.aborted) {
+        if (parent?.aborted) {
+          cancel()
+        } else {
+          arm()
+        }
+      }
+    },
+    dispose() {
+      disposed = true
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      parent?.removeEventListener('abort', cancel)
+    },
+  }
+}
+
 /** Why: AbortSignal 只是取消请求；即使端口不响应，也必须有界停止等待并处理晚到拒绝。 */
 export function interruptible<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(abortFault(signal))

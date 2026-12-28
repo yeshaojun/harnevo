@@ -36,6 +36,7 @@ export type {
   TokenUsageSummary,
   ToolCall,
   ToolDefinition,
+  ToolExecuteOptions,
   ToolResult,
   ToolRuntime,
   TrajectoryObserver,

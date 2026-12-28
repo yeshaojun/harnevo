@@ -8,11 +8,12 @@
 
 import { randomUUID } from 'node:crypto'
 import type { Component, Context } from 'cordis'
-import type { RegisteredToolInfo, ToolMiddleware, ToolSideEffect } from '../tool-registry/index.js'
+import type { RegisteredToolInfo, ToolExecutionOutcome, ToolMiddleware, ToolSideEffect } from '../tool-registry/index.js'
 import {
   PERMISSION_MODES,
   type ApprovalHandler,
   type ApprovalRequest,
+  type ApprovalResolution,
   type PermissionCheckResult,
   type PermissionControllerOptions,
   type PermissionMode,
@@ -113,12 +114,19 @@ function buildArgsPreview(parsedArgs: unknown, redactText: (text: string) => str
 export class PermissionController {
   private mode: PermissionMode
   private approvalHandler: ApprovalHandler | undefined
+  private readonly approvalTimeoutMs: number | undefined
   private readonly sessionGrants = new Set<string>()
   private readonly onModeChange: ((mode: PermissionMode) => void) | undefined
 
   constructor(options: PermissionControllerOptions = {}) {
     this.mode = options.initialMode ?? 'ask'
     this.approvalHandler = options.approvalHandler
+    this.approvalTimeoutMs =
+      typeof options.approvalTimeoutMs === 'number' &&
+      Number.isFinite(options.approvalTimeoutMs) &&
+      options.approvalTimeoutMs > 0
+        ? Math.floor(options.approvalTimeoutMs)
+        : undefined
     this.onModeChange = options.onModeChange
   }
 
@@ -225,11 +233,89 @@ export class PermissionController {
         createdAt: new Date().toISOString(),
       }
 
-      let resolution
+      const approvalHandler = this.approvalHandler
+      const approvalTimeoutMs = this.approvalTimeoutMs
+      const makeApprovalTimeoutOutcome = (timeoutMs?: number): ToolExecutionOutcome => {
+        const secHint = timeoutMs ? `超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒` : ''
+        return {
+          status: 'not_executed',
+          output: `permission_denied[approval_timeout]: 等待人工审批${secHint}未收到响应，本次工具调用（${ctx.tool.name}）尚未执行。注意：这并非文件过大或工具执行性能问题，请勿盲目拆分文件或重复重试，可向用户说明并等待确认。`,
+        }
+      }
+
+      // Why: 等待人类点击审批与工具本身执行必须解耦；若内核下发了 runWithoutToolTimeout，
+      // 审批期间暂停 toolTimeoutMs 计时（仍严格响应用户手动取消/整轮超时），彻底杜绝误报 tool_timeout。
+      const awaitApproval = async (baseSignal: AbortSignal): Promise<ApprovalResolution | ToolExecutionOutcome> => {
+        baseSignal.throwIfAborted()
+        if (!approvalTimeoutMs) {
+          return approvalHandler(request, baseSignal)
+        }
+
+        const localController = new AbortController()
+        let timedOut = false
+        const onBaseAbort = () => localController.abort(baseSignal.reason)
+        baseSignal.addEventListener('abort', onBaseAbort, { once: true })
+        const timer = setTimeout(() => {
+          timedOut = true
+          localController.abort(new Error('approval_timeout'))
+        }, approvalTimeoutMs)
+
+        try {
+          return await new Promise<ApprovalResolution | ToolExecutionOutcome>((resolve, reject) => {
+            const onLocalAbort = () => {
+              if (timedOut) {
+                resolve(makeApprovalTimeoutOutcome(approvalTimeoutMs))
+              } else {
+                reject(baseSignal.reason ?? new Error('approval_aborted'))
+              }
+            }
+            localController.signal.addEventListener('abort', onLocalAbort, { once: true })
+            Promise.resolve()
+              .then(() => approvalHandler(request, localController.signal))
+              .then(
+                res => {
+                  localController.signal.removeEventListener('abort', onLocalAbort)
+                  if (timedOut) {
+                    resolve(makeApprovalTimeoutOutcome(approvalTimeoutMs))
+                  } else if (baseSignal.aborted) {
+                    reject(baseSignal.reason ?? new Error('approval_aborted'))
+                  } else {
+                    resolve(res)
+                  }
+                },
+                err => {
+                  localController.signal.removeEventListener('abort', onLocalAbort)
+                  if (timedOut) {
+                    resolve(makeApprovalTimeoutOutcome(approvalTimeoutMs))
+                  } else {
+                    reject(err)
+                  }
+                },
+              )
+          })
+        } finally {
+          clearTimeout(timer)
+          baseSignal.removeEventListener('abort', onBaseAbort)
+        }
+      }
+
+      let resolutionOrOutcome: ApprovalResolution | ToolExecutionOutcome
       try {
-        resolution = await this.approvalHandler(request, ctx.exec.signal)
+        resolutionOrOutcome = ctx.exec.runWithoutToolTimeout
+          ? await ctx.exec.runWithoutToolTimeout(runSignal => awaitApproval(runSignal))
+          : await awaitApproval(ctx.exec.signal)
       } catch (error) {
-        // 取消或超时导致的异常必须向上抛出，交由内核统一结算 cancelled / unknown，且此时工具尚未执行。
+        // 兼容旧调用路径（未下发 runWithoutToolTimeout）：若在审批等待期触发 tool_timeout，
+        // 此时底层工具根本尚未执行，必须明确告知模型是审批超时而非工具执行卡死。
+        const abortReason = ctx.exec.signal.reason as { detail?: unknown; message?: unknown } | undefined
+        const isToolTimeoutDuringApproval =
+          !ctx.exec.runWithoutToolTimeout &&
+          ctx.exec.signal.aborted &&
+          (abortReason?.detail === 'tool_timeout' || abortReason?.message === 'tool_timeout')
+        if (isToolTimeoutDuringApproval) {
+          return makeApprovalTimeoutOutcome()
+        }
+        // 取消或整轮超时导致的异常必须向上抛出，交由内核统一结算 cancelled / timeout，且此时工具尚未执行。
         if (ctx.exec.signal.aborted) {
           throw error
         }
@@ -240,8 +326,13 @@ export class PermissionController {
         }
       }
 
+      if ('status' in resolutionOrOutcome) {
+        return resolutionOrOutcome
+      }
+
       ctx.exec.signal.throwIfAborted()
 
+      const resolution = resolutionOrOutcome
       if (resolution.decision === 'allow_session') {
         this.sessionGrants.add(ctx.tool.name)
         return next()

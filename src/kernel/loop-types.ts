@@ -206,6 +206,15 @@ export interface ContextPolicy {
   assemble(input: ContextInput, signal: AbortSignal): Promise<readonly Message[]>
 }
 
+/** 内核传给工具执行层的可选治理回调（向后兼容，忽略时退化为单信号计时）。 */
+export interface ToolExecuteOptions {
+  /**
+   * 暂停当前调用的单工具执行超时计时器（例如等待人类点击权限审批期间不计入 `toolTimeoutMs`）。
+   * 暂停期间仍严格受外层运行取消信号（用户停止 / 整轮 `maxDurationMs`）约束，绝不绕过取消底线。
+   */
+  readonly runWithoutToolTimeout?: <T>(work: (runSignal: AbortSignal) => Promise<T>) => Promise<T>
+}
+
 /** 工具端口；负责参数/权限校验、读取范围、动态并发安全判定与原始输出限制。 */
 export interface ToolRuntime {
   /** 当前可用工具集，执行权限仍须在 execute 中核实。 */
@@ -213,7 +222,12 @@ export interface ToolRuntime {
   /** 可选动态并发安全判定（Fail-Closed）；省略时内核保守按纯串行调度。 */
   isConcurrencySafe?(call: ToolCall): boolean
   /** 执行单个调用；取消与超时必须传递至执行端。 */
-  execute(call: ToolCall, signal: AbortSignal, maxOutputBytes: number): Promise<ToolResult>
+  execute(
+    call: ToolCall,
+    signal: AbortSignal,
+    maxOutputBytes: number,
+    options?: ToolExecuteOptions,
+  ): Promise<ToolResult>
 }
 
 /** 显式配置的运行限制；均须为正有限整数，首版不写入隐式默认阈值。 */

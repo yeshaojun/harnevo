@@ -657,4 +657,72 @@ describe('kernel/loop · minimal contracts', () => {
       cachedInputTokens: 18_000,
     })
   })
+
+  it('pauses toolTimeoutMs during runWithoutToolTimeout (e.g. human approval) while enforcing timeout on actual execution and immediate run cancellation', async () => {
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
+
+    // 1. 审批等待 90ms（> toolTimeoutMs=45）+ 实际执行 10ms -> 应顺利成功，不误报 tool_timeout
+    const h1 = harness([toolRequest([call('c-approve')]), answer('审批后执行成功')])
+    h1.ports.tools.execute = vi.fn(async (toolCall, signal, _maxBytes, execOpts): Promise<ToolResult> => {
+      expect(execOpts?.runWithoutToolTimeout).toBeTypeOf('function')
+      await execOpts!.runWithoutToolTimeout!(async () => {
+        await sleep(90)
+      })
+      signal.throwIfAborted()
+      await sleep(10)
+      signal.throwIfAborted()
+      return { callId: toolCall.id, status: 'success', output: 'approved_and_ran' }
+    })
+    const res1 = await runLoop('需要审批的工具', h1.ports, {
+      ...options,
+      budget: { ...options.budget, toolTimeoutMs: 45 },
+    })
+    expect(res1.stopReason).toBe('completed')
+    expect(res1.output).toBe('审批后执行成功')
+    const toolRec1 = h1.records.find(r => r.type === 'tool_result')
+    expect(toolRec1?.type === 'tool_result' && toolRec1.result.status).toBe('success')
+
+    // 2. 审批结束后工具实际执行耗时 90ms（> toolTimeoutMs=40）-> 仍应正常触发 tool_timeout
+    const h2 = harness([toolRequest([call('c-slow')]), answer('工具执行超时已处理')])
+    h2.ports.tools.execute = vi.fn(async (toolCall, signal, _maxBytes, execOpts): Promise<ToolResult> => {
+      await execOpts!.runWithoutToolTimeout!(async () => {
+        await sleep(60)
+      })
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, 120)
+        signal.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')) }, { once: true })
+      })
+      return { callId: toolCall.id, status: 'success', output: 'should_not_finish' }
+    })
+    const res2 = await runLoop('审批后卡死的慢工具', h2.ports, {
+      ...options,
+      budget: { ...options.budget, toolTimeoutMs: 40 },
+    })
+    expect(res2.stopReason).toBe('completed')
+    const toolRec2 = h2.records.find(r => r.type === 'tool_result')
+    expect(toolRec2?.type === 'tool_result' && toolRec2.result).toEqual({
+      callId: 'c-slow',
+      status: 'unknown',
+      output: 'tool_timeout',
+    })
+
+    // 3. 暂停期间用户主动取消（options.signal.abort()）-> 必须立即中止，绝不悬挂
+    const ac = new AbortController()
+    const h3 = harness([toolRequest([call('c-cancel')]), answer('never')])
+    h3.ports.tools.execute = vi.fn(async (toolCall, _signal, _maxBytes, execOpts): Promise<ToolResult> => {
+      await execOpts!.runWithoutToolTimeout!(async (runSignal: AbortSignal) => {
+        setTimeout(() => ac.abort(), 20)
+        await new Promise<void>((_resolve, reject) => {
+          runSignal.addEventListener('abort', () => reject(new Error('user_cancelled')), { once: true })
+        })
+      })
+      return { callId: toolCall.id, status: 'success', output: 'never' }
+    })
+    const res3 = await runLoop('审批期间取消', h3.ports, {
+      ...options,
+      signal: ac.signal,
+      budget: { ...options.budget, toolTimeoutMs: 40 },
+    })
+    expect(res3.stopReason).toBe('cancelled')
+  })
 })

@@ -8,7 +8,7 @@
  */
 
 import { Service, type Context } from 'cordis'
-import type { ToolCall, ToolDefinition, ToolResult, ToolRuntime } from '../../kernel/index.js'
+import type { ToolCall, ToolDefinition, ToolExecuteOptions, ToolResult, ToolRuntime } from '../../kernel/index.js'
 import type {
   RegisteredToolInfo,
   ToolConcurrencyGuard,
@@ -300,7 +300,12 @@ export class ToolRegistry extends Service implements ToolRuntime {
   /**
    * 统一路由与执行管线：取消检查 → 名称路由 → 参数校验 → 中间件洋葱链 → 工具执行 → 出口脱敏与字节裁剪。
    */
-  async execute(call: ToolCall, signal: AbortSignal, maxOutputBytes: number): Promise<ToolResult> {
+  async execute(
+    call: ToolCall,
+    signal: AbortSignal,
+    maxOutputBytes: number,
+    options?: ToolExecuteOptions,
+  ): Promise<ToolResult> {
     signal.throwIfAborted()
 
     const entry = this.entries.get(call.name)
@@ -332,6 +337,7 @@ export class ToolRegistry extends Service implements ToolRuntime {
       signal,
       maxOutputBytes,
       redactText: this.redactText,
+      ...(options?.runWithoutToolTimeout ? { runWithoutToolTimeout: options.runWithoutToolTimeout } : {}),
     }
     const toolInfo: RegisteredToolInfo = {
       ...entry.info,
