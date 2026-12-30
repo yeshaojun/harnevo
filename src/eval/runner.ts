@@ -40,7 +40,7 @@ const SAFE_RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/
 /** 根据任务声明的模拟审批策略构造确定性审批回调（未配置时返回 undefined，走无交互 Fail-Closed）。 */
 export function createEvalApprovalHandler(policy?: EvalApprovalPolicy): ApprovalHandler | undefined {
   if (!policy) return undefined
-  return async (request) => {
+  return async (request, signal) => {
     switch (policy) {
       case 'deny_all':
         return { decision: 'deny', reason: 'eval_policy_deny_all' }
@@ -48,6 +48,24 @@ export function createEvalApprovalHandler(policy?: EvalApprovalPolicy): Approval
         return { decision: 'allow_once' }
       case 'allow_session_all':
         return { decision: 'allow_session' }
+      case 'slow_allow_once':
+        // Why: 模拟人类阅读审批弹窗的耗时（220ms），用于配合短 toolTimeoutMs（如 120ms）回归审批超时解耦契约。
+        await new Promise<void>((resolveDelay, rejectDelay) => {
+          if (signal.aborted) {
+            rejectDelay(new Error('approval_aborted'))
+            return
+          }
+          const timer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort)
+            resolveDelay()
+          }, 220)
+          const onAbort = () => {
+            clearTimeout(timer)
+            rejectDelay(new Error('approval_aborted'))
+          }
+          signal.addEventListener('abort', onAbort, { once: true })
+        })
+        return { decision: 'allow_once' }
       case 'allow_write_deny_exec':
         return request.sideEffect === 'write'
           ? { decision: 'allow_once' }

@@ -50,6 +50,27 @@ describe('cli/args', () => {
       contextStrategy: 'basic',
       open: false,
     })
+    expect(parseCliArgs(['web', '--memory', 'mind', '--no-open'])).toEqual({
+      mode: 'web',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      memoryMode: 'mind',
+      open: false,
+    })
+    expect(parseCliArgs(['chat', '--memory=fast'])).toEqual({
+      mode: 'repl',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      memoryMode: 'fast',
+    })
+    expect(parseCliArgs(['run', '--memory', 'off', 'ping'])).toEqual({
+      mode: 'run',
+      harnessMode: 'coding',
+      permissionMode: 'ask',
+      memoryMode: 'off',
+      prompt: 'ping',
+    })
+    expect(parseCliArgs(['--memory', 'invalid']).mode).toBe('error')
     expect(parseCliArgs(['--context', 'invalid']).mode).toBe('error')
     expect(parseCliArgs(['--port=9090', '--no-open', '--mode=read-only'])).toEqual({
       mode: 'web',
@@ -318,5 +339,108 @@ describe('cli/runner', () => {
     expect(joined).toContain('[usage] total=1200 input=1000 output=200 cached=600 uncached=400 cacheHit=60.0% cacheWrite=150')
     expect(joined).toContain('[usage] total=1100 input=1000 output=100 cached=900 uncached=100 cacheHit=90.0%')
     expect(joined).toContain('当前会话累计用量（2 轮）：总计 2,300 tok（输入 2,000 / 输出 300） | 缓存命中: 1,500 (75.0%) · 未命中输入: 500 · 缓存写入: 150')
+  })
+
+  it('supports /memory REPL commands for inspecting status, switching modes, consolidating, deleting slots, and clearing', async () => {
+    const { mkdtemp, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { createUnifiedRuntime } = await import('../recipes/unified/index.js')
+
+    const tempWs = await mkdtemp(join(tmpdir(), 'harnevo-cli-mem-'))
+    try {
+      const transport = vi.fn<typeof fetch>(async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> }
+        const sys = body.messages[0]?.content ?? ''
+        const userMsg = body.messages.at(-1)?.content ?? ''
+        if (sys.includes('异步心智状态巩固器')) {
+          const epMatch = userMsg.match(/\[([^\s|\]]+)\s*\|/)
+          const epId = epMatch?.[1] ?? 'unknown'
+          return new Response(
+            JSON.stringify({
+              model: 'fixture-cli-mem',
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    role: 'assistant',
+                    content: JSON.stringify({
+                      operations: [
+                        {
+                          op: 'add',
+                          dimension: 'shared.project_rules',
+                          content: '日期处理统一调用 @pay/time-kit',
+                          epistemic: 'observed',
+                          source_episode_ids: [epId],
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 40, completion_tokens: 20 },
+            }),
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            model: 'fixture-cli-mem',
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: '已记住该规范。' } }],
+            usage: { prompt_tokens: 30, completion_tokens: 10 },
+          }),
+        )
+      })
+
+      const input = new PassThrough()
+      const output = new PassThrough()
+      const out: string[] = []
+
+      input.end(
+        [
+          '我们团队日期处理统一用 @pay/time-kit',
+          '/memory consolidate',
+          '/memory',
+          '/memory mode mind',
+          '/memory delete s1',
+          '/memory clear',
+          '/exit',
+          '',
+        ].join('\n'),
+      )
+
+      const exitCode = await runCli(['chat', '--memory', 'auto'], {
+        workspaceRoot: tempWs,
+        createRuntime: async (_log, _mode, permissionMode, contextStrategy, memoryMode) =>
+          createUnifiedRuntime({
+            workspaceRoot: tempWs,
+            permissionMode: permissionMode ?? 'ask',
+            contextStrategy: contextStrategy ?? 'managed',
+            memory: { mode: memoryMode ?? 'auto', autoConsolidateEveryTurns: 0 },
+            model: {
+              baseUrl: 'https://fixture.invalid/v1',
+              apiKey: 'sk-cli-mem-test',
+              modelId: 'fixture-cli-mem',
+              reasoningEffort: 'high',
+              fetch: transport,
+            },
+          }),
+        input,
+        output,
+        writeOut: (line) => out.push(line),
+        writeErr: () => {},
+        registerSigint: () => () => {},
+      })
+
+      expect(exitCode).toBe(0)
+      const joined = out.join('\n')
+      expect(joined).toContain('记忆巩固完成：处理 2 条情节')
+      expect(joined).toContain('[s1] shared.project_rules')
+      expect(joined).toContain('日期处理统一调用 @pay/time-kit')
+      expect(joined).toContain('已切换长期记忆模式为：mind（全量心智推理）')
+      expect(joined).toContain('已删除记忆状态槽 [s1]')
+      expect(joined).toContain('已清空当前项目的全部记忆状态槽与原始情节库')
+    } finally {
+      await rm(tempWs, { recursive: true, force: true })
+    }
   })
 })

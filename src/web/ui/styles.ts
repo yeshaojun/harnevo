@@ -6,6 +6,7 @@
  */
 
 import { evalWorkbenchCss } from './eval-styles.js'
+import { memoryWorkbenchCss } from './memory-styles.js'
 
 export const workbenchCss = `
 :root {
@@ -1823,4 +1824,4 @@ button:disabled {
   gap: 6px;
   flex-shrink: 0;
 }
-` + evalWorkbenchCss
+` + evalWorkbenchCss + memoryWorkbenchCss

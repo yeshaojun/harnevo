@@ -1,27 +1,70 @@
 ## Why
 
-真实运行轨迹 #7f9e9f12 暴露两条连锁缺陷：1) loop.ts 的 toolTimeoutMs(90s) 包裹整个 ports.tools.execute()，将人类点击权限审批的等待时间误算进工具执行超时并返回裸 tool_timeout(status=unknown)，误导模型认为大文件写入超时而被迫拆分 25 步小块写入；2) write_file(append=true) 在模型参数无首尾换行时纯字节拼接且无边界预览，导致 5 个测试文件在分块边界粘连并产生 67 个语法错误。
+[G-01] 为 Harnevo 构建零向量化、可审计的长期记忆能力，并用真实多会话数据对比传统四层分层画像与论文 arXiv:2611.16223v1（MindMem）心智状态方案；基于实验 001 结论（MindMem SMR 92.31% vs Profile/Oracle 84.62%，Know->Use Gap 砍半，但全量 Mind 延迟 +1.94s）将「14 维结构化状态槽 + 溯源指针 + 快慢双路径 + 每轮后台静默提取」正式接入主干。同时合入 12-28 评测中心目录固定与 6 道近期回归评测任务。
 
 ## What Changed
 
-1) 内核（src/kernel/limits.ts、loop-types.ts、loop.ts、index.ts）：新增 pausableDeadline 与向后兼容的可选 ToolExecuteOptions.runWithoutToolTimeout，允许在人工审批等待期间暂停单工具倒计时，同时保持对 run.signal（用户取消/整轮 maxDurationMs）的即时响应；2) 工具注册表（src/plugins/tool-registry/）：向 ToolExecutionContext 透传 runWithoutToolTimeout；3) 权限控制器（src/plugins/permission/）：审批等待经由 runWithoutToolTimeout 执行，新增可选 approvalTimeoutMs 独立超时配置，超时/旧路径审批超时返回 status=not_executed 与明确的 permission_denied[approval_timeout] 提示，告知模型工具未执行且与文件大小/性能无关；4) write_file 工具（src/plugins/tool-write-file/）：append=true 且目标非空文本文件首尾均无换行时通过 O_NOFOLLOW 安全读取并按原文件 LF/CRLF 风格自动补换行（计入 maxWriteBytes），回显拼接处前后各 2 行带行号预览与 autoNewline 标记，并更新工具描述提示常规文件应整文件一次写入；5) 补充 3 组端到端与单元测试及 session note。
+1) 新增 memory-core / memory-profile / memory-mindmem 三个独立记忆插件及实验 001（含三场景基准、盲评裁判、真实模型 results.json 与完整报告）；2) 在 memory-mindmem 实现 off/fast/auto/mind 快慢双路径路由、脱敏磁盘持久化（episodes.jsonl + mind-state.json）与槽位删改；3) 无侵入接入 UnifiedRuntime（按项目隔离于 runs/memory/，默认 auto 模式 + 每轮完成后单飞尾随续跑后台自动提取，零修改 src/kernel/）；4) 扩展 CLI --memory 与 REPL /memory 指令；5) 新增 Web 记忆白盒 REST/SSE API、顶栏模式选择器、「长期记忆」主视图（含溯源原始对话展开）与轨迹召回卡片；6) 同步合入 12-28 评测中心固定目录与 25 题种子集扩展。
 
 ## Files Changed
 
 ```
-A	.changes/session-notes/2026-12-28-approval-timeout-and-write-append.md
-M	src/kernel/index.ts
-M	src/kernel/limits.ts
-M	src/kernel/loop-types.ts
-M	src/kernel/loop.test.ts
-M	src/kernel/loop.ts
-M	src/plugins/permission/controller.ts
-M	src/plugins/permission/permission.test.ts
-M	src/plugins/permission/types.ts
-M	src/plugins/tool-registry/registry.ts
-M	src/plugins/tool-registry/types.ts
-M	src/plugins/tool-write-file/tool-write-file.test.ts
-M	src/plugins/tool-write-file/write-file.ts
+A	.changes/session-notes/2026-12-28-eval-suite-and-center-dir.md
+A	.changes/session-notes/2026-12-29-memory-profile-vs-mindmem.md
+A	.changes/session-notes/2026-12-30-memory-mainline-slice1.md
+A	.changes/session-notes/2026-12-30-memory-mainline-slice2-web.md
+A	evals/fixtures/skills-governance/.agents/skills/.loctek-release-backup-20261130/SKILL.md
+A	evals/fixtures/skills-governance/.agents/skills/release-check/SKILL.md
+A	evals/fixtures/skills-governance/.changes/adr/ADR-001.md
+A	evals/fixtures/skills-governance/README.md
+A	evals/fixtures/skills-governance/data/metrics.json
+A	evals/fixtures/skills-governance/docs/ops-note.md
+A	evals/fixtures/skills-governance/test/formatter.test.mjs
+A	experiments/001-memory-profile-vs-mindmem/README.md
+A	experiments/001-memory-profile-vs-mindmem/benchmark/judges.ts
+A	experiments/001-memory-profile-vs-mindmem/benchmark/scenarios.ts
+A	experiments/001-memory-profile-vs-mindmem/results.json
+A	experiments/001-memory-profile-vs-mindmem/run-experiment.ts
+M	src/cli/args.ts
+M	src/cli/cli.test.ts
+M	src/cli/runner.ts
+M	src/eval/eval.test.ts
+M	src/eval/runner.ts
+A	src/eval/tasks/governance.ts
+M	src/eval/tasks/index.ts
+M	src/eval/types.ts
+A	src/plugins/memory-core/context-bridge.ts
+A	src/plugins/memory-core/episodic-store.ts
+A	src/plugins/memory-core/index.ts
+A	src/plugins/memory-core/llm-helper.ts
+A	src/plugins/memory-core/memory-core.test.ts
+A	src/plugins/memory-core/retriever.ts
+A	src/plugins/memory-core/types.ts
+A	src/plugins/memory-mindmem/consolidator.ts
+A	src/plugins/memory-mindmem/index.ts
+A	src/plugins/memory-mindmem/memory-mindmem.test.ts
+A	src/plugins/memory-mindmem/mind-reasoner.ts
+A	src/plugins/memory-mindmem/provenance.ts
+A	src/plugins/memory-mindmem/provider.ts
+A	src/plugins/memory-mindmem/router.ts
+A	src/plugins/memory-mindmem/schema.ts
+A	src/plugins/memory-profile/consolidator.ts
+A	src/plugins/memory-profile/index.ts
+A	src/plugins/memory-profile/memory-profile.test.ts
+A	src/plugins/memory-profile/provider.ts
+A	src/plugins/memory-profile/types.ts
+M	src/recipes/unified/index.ts
+M	src/recipes/unified/unified.test.ts
+M	src/web/server.ts
+M	src/web/session-manager.ts
+M	src/web/types.ts
+M	src/web/ui/client.ts
+M	src/web/ui/eval-client.ts
+M	src/web/ui/html.ts
+A	src/web/ui/memory-client.ts
+A	src/web/ui/memory-styles.ts
+M	src/web/ui/styles.ts
+M	src/web/web.test.ts
 ```
 
 ## Related Issues
@@ -38,11 +81,11 @@ TODO
 
 ## Validation
 
-npm run typecheck 通过；npm test 26 文件 147/147 通过（含 loop/permission/tool-write-file 新增回归测试）；npm run build 通过；node tools/loctek/match-checks.mjs 与 git diff --cached --check 通过。
+L0 match-checks 命中 CHK-001 并逐项核对零回归；L1 轻量白盒走查通过（覆盖空值/损坏快照隔离、单飞尾随续跑防自旋、Web 写接口同源与 Token 403/400/404/409 鉴权、脱敏边界与 src/kernel 零改动）；执行 corepack pnpm@8.15.9 typecheck、vitest run（29/29 文件、162/162 用例全通过，含 25 题 Eval 参考解自检）与 build 全部通过；实验 001 已使用真实模型 DeepSeek-v4-1-flash-1017-it4 完成三场景四组对照。
 
 ## Risks
 
-涉及内核超时控制（src/kernel/limits.ts、loop.ts）与权限审批路径（src/plugins/permission/controller.ts）：必须保留 run.signal 用户取消与整轮 maxDurationMs 底线（暂停期间不得悬挂）、审批超时/拒绝必须 Fail-Closed 返回 not_executed 且绝不调用 next()；write_file(append=true) 定位于代码/文本按行分块追加，若需纯字节无换行拼接应使用 edit_file 或整文件写入；所有新增字段均可选，回滚本提交即可恢复原行为。
+1) 逐轮后台自动提取每完成 1 轮会额外发起 1 次无工具关闭 thinking 的模型调用，长对话会增加一定后台 Token 消耗（可通过 --memory off 或 autoConsolidateEveryTurns=0 关闭）；2) evals/fixtures/skills-governance/keys/prod.pem 因命中 .pem 规则被自动拦截未纳入提交，测试夹具需留意该金丝雀文件处理；3) 历史磁盘轨迹回放仅能从 model_request 解析 <memory_context> 摘要，实时召回完整元数据仅对当前进程有效。
 
 ## Rollback Plan
 
@@ -50,4 +93,4 @@ TODO
 
 ## Loctek Records
 
-- Intent: .changes/intents/main/2026-12-28T02-50-31-048Z-intent.md
+- Intent: .changes/intents/main/2026-12-30T13-47-26-045Z-intent.md

@@ -10,6 +10,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { basename, resolve } from 'node:path'
+import { normalizeMemoryMode } from '../plugins/memory-mindmem/index.js'
 import { normalizePermissionMode, type ApprovalDecision } from '../plugins/permission/index.js'
 import { WorkbenchSessionManager } from './session-manager.js'
 import type { WorkbenchServer, WorkbenchServerOptions } from './types.js'
@@ -106,6 +107,7 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
     mode: options.mode,
     permissionMode: options.permissionMode,
     contextStrategy: options.contextStrategy,
+    memoryMode: options.memoryMode,
     workspaceRoot,
     runsDirectory: options.runsDirectory,
     projectRegistryFilePath: options.projectRegistryFilePath,
@@ -265,6 +267,62 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
         return
       }
 
+      if (method === 'GET' && pathname === '/api/memory') {
+        sendJson(res, 200, manager.getMemoryState())
+        return
+      }
+
+      if (method === 'GET' && pathname === '/api/memory/episodes') {
+        const rawIds = requestUrl.searchParams.get('ids') ?? ''
+        const ids = rawIds ? rawIds.split(',').map((s) => s.trim()).filter(Boolean) : []
+        sendJson(res, 200, { episodes: manager.getMemoryEpisodes(ids) })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/memory/mode') {
+        const body = await readJsonBody(req)
+        const raw = typeof body.mode === 'string'
+          ? body.mode
+          : typeof body.memoryMode === 'string'
+            ? body.memoryMode
+            : ''
+        const normalized = normalizeMemoryMode(raw)
+        if (!normalized) {
+          sendJson(res, 400, {
+            code: 'invalid_memory_mode',
+            message: '无效的记忆模式，仅支持 off、fast、auto 或 mind。',
+          })
+          return
+        }
+        const outcome = manager.setMemoryMode(normalized)
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/memory/consolidate') {
+        const outcome = await manager.consolidateMemory()
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
+        return
+      }
+
+      if (method === 'POST' && pathname === '/api/memory/clear') {
+        const outcome = await manager.clearMemory()
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
+        return
+      }
+
       if (method === 'GET' && pathname === '/api/projects') {
         const projects = await manager.listProjects()
         sendJson(res, 200, { projects, activeProjectPath: manager.workspaceRoot })
@@ -380,6 +438,22 @@ export async function startWorkbenchServer(options: WorkbenchServerOptions = {})
           return
         }
         sendJson(res, 200, trace)
+        return
+      }
+
+      if (
+        method === 'DELETE' &&
+        segments.length === 4 &&
+        segments[0] === 'api' &&
+        segments[1] === 'memory' &&
+        segments[2] === 'slots'
+      ) {
+        const outcome = await manager.deleteMemorySlot(segments[3]!)
+        if (!outcome.ok) {
+          sendJson(res, outcome.statusCode, { code: outcome.code, message: outcome.message })
+          return
+        }
+        sendJson(res, 200, outcome)
         return
       }
 

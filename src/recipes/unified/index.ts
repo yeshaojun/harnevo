@@ -31,6 +31,19 @@ import {
   type ManagedContextOptions,
 } from '../../plugins/context-managed/index.js'
 import { createDoomLoopHook, type DoomLoopOptions } from '../../plugins/doom-loop/index.js'
+import {
+  MemoryContextBridge,
+  type EpisodicTurn,
+  type MemoryConsolidationResult,
+  type MemoryRecallResult,
+} from '../../plugins/memory-core/index.js'
+import {
+  AGENT_COLLAB_SCHEMA,
+  MindMemMemoryProvider,
+  type MemoryMode,
+  type MemoryRuntimeSnapshot,
+  type MindSlotSchema,
+} from '../../plugins/memory-mindmem/index.js'
 import { OpenAIChatModel, type ChatModelOptions } from '../../plugins/model-openai-chat/index.js'
 import { wrapResilientModel, type ModelResilienceOptions } from '../../plugins/model-resilience/index.js'
 import { createOutputOffloadPlugin, type OutputOffloadOptions } from '../../plugins/output-offload/index.js'
@@ -99,10 +112,34 @@ export function fromLegacyHarnessMode(mode: HarnessMode): PermissionMode {
   return mode === 'coding' ? 'full-auto' : 'ask'
 }
 
+/** 统一运行时记忆治理配置旋钮（零向量化结构化状态槽 + 快慢双路径）。 */
+export interface UnifiedMemoryOptions {
+  /** 初始记忆档位：off / fast / auto / mind；真实运行默认 auto，注入测试替身未显式指定时默认 off。 */
+  readonly mode?: MemoryMode
+  /** 自定义状态槽 Schema；默认 AGENT_COLLAB_SCHEMA（14 维工程/个人协作模型）。 */
+  readonly schema?: MindSlotSchema
+  /** 累计新增多少轮已完成对话后自动触发后台异步巩固，默认 1 轮（每轮完成后立刻后台静默提取；0 表示仅手动巩固）。 */
+  readonly autoConsolidateEveryTurns?: number
+  /** auto 模式下活跃状态槽超过该数量时自动升档 Mind 推理，默认 12。 */
+  readonly autoMindSlotThreshold?: number
+  /** fast 快路径单轮最多拼装的活跃状态槽数，默认 10。 */
+  readonly maxFastSlots?: number
+  /** 单轮注入主生成器的最大原始情节证据条数，默认 6。 */
+  readonly maxEvidenceRecords?: number
+  /** 在线召回完成后的白盒观测回调。 */
+  readonly onRecall?: (result: MemoryRecallResult) => void
+  /** 后台或手动巩固完成后的白盒观测回调。 */
+  readonly onConsolidate?: (result: MemoryConsolidationResult) => void
+}
+
 /** 统一运行时装配选项；兼容 ReadonlyRecipeOptions，测试可显式注入连接与传输。 */
 export interface UnifiedRecipeOptions {
   /** 初始权限模式，默认 ask（只读自动放行，写与命令需人工审批）。 */
   permissionMode?: PermissionMode
+  /** 初始记忆模式快捷配置（等价于 memory.mode）：off / fast / auto / mind。 */
+  memoryMode?: MemoryMode
+  /** 完整记忆模块配置旋钮。 */
+  memory?: UnifiedMemoryOptions
   /** 上下文管理策略：默认 managed（阶梯微压缩 + 语义摘要），可选 basic 作为对照基线。 */
   contextStrategy?: ContextStrategy
   /** 可选 managed 上下文管理参数覆盖（阈值、保留轮次、超时等）。 */
@@ -159,18 +196,36 @@ export interface UnifiedRunOptions {
   readonly signal?: AbortSignal
   /** 仅包含前置已完成对话的消息列表，由外层会话显式管理。 */
   readonly initialMessages?: readonly Message[]
+  /** 可选会话标识，用于将已完成轮次关联至长期情节库。 */
+  readonly sessionId?: string
 }
 
-/** 统一运行时对外句柄：向下兼容 HarnessRuntime / ReadonlyRuntime，同时暴露权限模式动态切换与审批治理能力。 */
+/** 统一运行时对外句柄：向下兼容 HarnessRuntime / ReadonlyRuntime，同时暴露权限模式动态切换、记忆治理与审批能力。 */
 export interface UnifiedRuntime extends HarnessRuntime {
   /** 兼容历史接口的双态摘要（read-only / coding），随 permissionMode 实时同步。 */
   readonly mode: HarnessMode
   /** 当前生效的四档权限模式。 */
   readonly permissionMode: PermissionMode
+  /** 当前生效的记忆模式（off / fast / auto / mind）。 */
+  readonly memoryMode: MemoryMode
   /** 当前生效的上下文管理策略（managed / basic）。 */
   readonly contextStrategy: ContextStrategy
   /** 最近一次上下文组装的白盒压缩统计（尚未运行或 basic 模式时为 undefined）。 */
   getLastContextStats(): ContextSnapshotStats | undefined
+  /** 读取当前项目隔离的脱敏记忆运行快照（状态槽、待巩固数、情节总数等）。 */
+  getMemorySnapshot(): MemoryRuntimeSnapshot
+  /** 读取最近一次在线记忆召回的白盒结果（路径、选中槽位、溯源补回、耗时等）。 */
+  getLastMemoryRecall(): MemoryRecallResult | undefined
+  /** 按 ID 列表读取脱敏原始对话片段（供溯源排查与界面展示）。 */
+  getMemoryEpisodes(ids: readonly string[]): readonly EpisodicTurn[]
+  /** 空闲时切换记忆运行模式；任务运行中调用会抛出错误以防止单轮运行内语义漂移。 */
+  setMemoryMode(mode: MemoryMode): void
+  /** 手动触发一次记忆巩固（若后台已有在途巩固则单飞复用，绝不并发冲突）。 */
+  consolidateMemory(signal?: AbortSignal): Promise<MemoryConsolidationResult>
+  /** 删除指定 ID 的单条记忆状态槽并原子落盘。 */
+  deleteMemorySlot(slotId: string): Promise<boolean>
+  /** 清空当前项目的全部记忆状态槽与原始情节库。 */
+  clearMemory(): Promise<void>
   /** 当前绑定的工作区根目录。 */
   readonly workspaceRoot: string
   /** 当前轨迹 JSONL 落盘目录。 */
@@ -401,6 +456,152 @@ export async function createUnifiedRuntime(options: UnifiedRecipeOptions = {}): 
     }
   })()
 
+  // Why: 真实运行时默认开启 auto 快慢双路径；测试/Eval 注入自定义 model 替身且未显式指定 memory 时默认 off，
+  // 防止脚本化 FakeModel 请求序列受到隐式巩固或 Mind 调用干扰。
+  const initialMemoryMode: MemoryMode =
+    options.memory?.mode ?? options.memoryMode ?? (options.model ? 'off' : 'auto')
+  const autoConsolidateEveryTurns = options.memory?.autoConsolidateEveryTurns ?? 1
+  const memoryDirectory = join(runsDirectory, 'memory')
+  const memoryProvider = new MindMemMemoryProvider({
+    model: ports.model,
+    initialMode: initialMemoryMode,
+    schema: options.memory?.schema ?? AGENT_COLLAB_SCHEMA,
+    ...(options.memory?.autoMindSlotThreshold !== undefined
+      ? { autoMindSlotThreshold: options.memory.autoMindSlotThreshold }
+      : {}),
+    ...(options.memory?.maxFastSlots !== undefined ? { maxFastSlots: options.memory.maxFastSlots } : {}),
+    defaultMaxEvidenceRecords: options.memory?.maxEvidenceRecords ?? 6,
+    episodesFilePath: join(memoryDirectory, 'episodes.jsonl'),
+    stateFilePath: join(memoryDirectory, 'mind-state.json'),
+    redactText,
+  })
+  await memoryProvider.loadFromDisk()
+
+  let lastMemoryRecall: MemoryRecallResult | undefined
+  const memoryBridge = new MemoryContextBridge({
+    inner: ports.context,
+    memory: memoryProvider,
+    maxEvidenceRecords: options.memory?.maxEvidenceRecords ?? 6,
+    roleSummary: 'Harnevo 长期工程协作助手',
+    onRecall: (recallResult) => {
+      lastMemoryRecall = recallResult
+      const route = typeof recallResult.debugMetadata?.route === 'string' ? recallResult.debugMetadata.route : recallResult.strategy
+      if (route !== 'off' && route !== 'empty') {
+        const slotCount = recallResult.selectedSlotIds?.length ?? 0
+        options.onProgress?.(
+          `memory:recall route=${route} slots=${slotCount} episodes=${recallResult.recalledEpisodes.length} latencyMs=${recallResult.latencyMs}`,
+        )
+      }
+      options.memory?.onRecall?.(recallResult)
+    },
+  })
+
+  const loopPorts = {
+    ...ports,
+    context: memoryBridge,
+  }
+
+  let activeConsolidation: { controller: AbortController; promise: Promise<MemoryConsolidationResult> } | undefined
+
+  const triggerConsolidation = (externalSignal?: AbortSignal): Promise<MemoryConsolidationResult> => {
+    if (status === 'disposing' || status === 'disposed') {
+      return Promise.reject(new Error('runtime_not_idle'))
+    }
+    if (activeConsolidation) {
+      return activeConsolidation.promise
+    }
+    const controller = new AbortController()
+    const onExternalAbort = () => controller.abort()
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
+    if (externalSignal?.aborted) controller.abort()
+
+    let madeProgress = false
+    const promise = memoryProvider
+      .consolidate(controller.signal)
+      .then((res) => {
+        madeProgress = res.updated && res.processedTurns > 0
+        if (res.updated) {
+          options.onProgress?.(
+            `memory:consolidate processed=${res.processedTurns} latencyMs=${res.latencyMs}${res.summary ? ` ${res.summary}` : ''}`,
+          )
+        }
+        options.memory?.onConsolidate?.(res)
+        return res
+      })
+      .finally(() => {
+        externalSignal?.removeEventListener('abort', onExternalAbort)
+        activeConsolidation = undefined
+        // Why: 单飞尾随续跑——若本轮后台提取期间用户又完成了新对话，自动接续消化剩余情节；
+        // 仅在上一批取得实质进展（madeProgress=true）时续跑，防止模型异常输出导致自旋死循环。
+        if (
+          madeProgress &&
+          !controller.signal.aborted &&
+          status !== 'disposing' &&
+          status !== 'disposed' &&
+          autoConsolidateEveryTurns > 0 &&
+          memoryProvider.getMode() !== 'off' &&
+          memoryProvider.getPendingConsolidationCount() >= autoConsolidateEveryTurns * 2
+        ) {
+          void triggerConsolidation().catch((err) => {
+            options.onProgress?.(
+              `memory:consolidate_skipped reason=${err instanceof Error ? err.message : 'unknown'}`,
+            )
+          })
+        }
+      })
+
+    activeConsolidation = { controller, promise }
+    return promise
+  }
+
+  const recordCompletedTurn = async (
+    inputText: string,
+    result: LoopResult,
+    sessionId: string | undefined,
+  ): Promise<void> => {
+    if (memoryProvider.getMode() === 'off') return
+    if (result.stopReason !== 'completed' || !result.output.trim()) return
+
+    const now = new Date().toISOString()
+    const baseTurn = memoryProvider.getNextTurnIndex()
+    const epPrefix = result.roundId ?? `r_${Date.now()}_${baseTurn}`
+    const resolvedSessionId = sessionId ?? 'default'
+
+    await memoryProvider.ingest([
+      {
+        id: `${epPrefix}_u`,
+        sessionId: resolvedSessionId,
+        turnIndex: baseTurn,
+        timestamp: now,
+        speaker: 'user',
+        content: inputText,
+      },
+      {
+        id: `${epPrefix}_a`,
+        sessionId: resolvedSessionId,
+        turnIndex: baseTurn + 1,
+        timestamp: now,
+        speaker: 'assistant',
+        content: result.output,
+      },
+    ])
+
+    // 达到轮次阈值后非阻塞异步触发单飞巩固，绝不拖慢主回复返回
+    if (
+      autoConsolidateEveryTurns > 0 &&
+      !activeConsolidation &&
+      status !== 'disposing' &&
+      status !== 'disposed' &&
+      memoryProvider.getPendingConsolidationCount() >= autoConsolidateEveryTurns * 2
+    ) {
+      void triggerConsolidation().catch((err) => {
+        options.onProgress?.(
+          `memory:consolidate_skipped reason=${err instanceof Error ? err.message : 'unknown'}`,
+        )
+      })
+    }
+  }
+
   const runWithHistory = (input: string, runOptions: UnifiedRunOptions = {}): Promise<LoopResult> => {
     if (status !== 'idle') {
       return Promise.resolve({
@@ -434,8 +635,10 @@ export async function createUnifiedRuntime(options: UnifiedRecipeOptions = {}): 
       ...(options.extraHooks ?? []),
     ]
 
+    // 新一轮运行前清空单轮召回缓存；同轮工具循环内复用本次召回结果以稳定 KV Cache
+    memoryBridge.clearCache()
     status = 'running'
-    const promise = runLoop(input, ports, {
+    const promise = runLoop(input, loopPorts, {
       systemPrompt,
       ...(runOptions.initialMessages?.length ? { initialMessages: runOptions.initialMessages } : {}),
       thinking,
@@ -447,11 +650,22 @@ export async function createUnifiedRuntime(options: UnifiedRecipeOptions = {}): 
       ...(loopHooks.length > 0 ? { hooks: loopHooks } : {}),
       ...(options.onTextDelta ? { onTextDelta: (delta: string) => options.onTextDelta?.(redactText(delta)) } : {}),
       signal: controller.signal,
-    }).finally(() => {
-      runOptions.signal?.removeEventListener('abort', cancel)
-      active = undefined
-      if (status === 'running') status = 'idle'
     })
+      .then(async (result) => {
+        try {
+          await recordCompletedTurn(input, result, runOptions.sessionId)
+        } catch (err) {
+          options.onProgress?.(
+            `memory:ingest_failed reason=${err instanceof Error ? err.message : 'unknown'}`,
+          )
+        }
+        return result
+      })
+      .finally(() => {
+        runOptions.signal?.removeEventListener('abort', cancel)
+        active = undefined
+        if (status === 'running') status = 'idle'
+      })
     active = { controller, promise }
     return promise
   }
@@ -463,9 +677,39 @@ export async function createUnifiedRuntime(options: UnifiedRecipeOptions = {}): 
     get permissionMode(): PermissionMode {
       return permissionController.getMode()
     },
+    get memoryMode(): MemoryMode {
+      return memoryProvider.getMode()
+    },
     contextStrategy,
     getLastContextStats() {
       return lastContextStats ? { ...lastContextStats } : undefined
+    },
+    getMemorySnapshot() {
+      return memoryProvider.getRuntimeSnapshot()
+    },
+    getLastMemoryRecall() {
+      return lastMemoryRecall
+    },
+    getMemoryEpisodes(ids) {
+      return memoryProvider.getEpisodesByIds(ids)
+    },
+    setMemoryMode(nextMode: MemoryMode) {
+      if (status === 'running') {
+        throw new Error('cannot_change_memory_mode_while_running')
+      }
+      if (status !== 'idle') {
+        throw new Error('runtime_not_idle')
+      }
+      memoryProvider.setMode(nextMode)
+    },
+    consolidateMemory(signal) {
+      return triggerConsolidation(signal)
+    },
+    deleteMemorySlot(slotId) {
+      return memoryProvider.deleteSlot(slotId)
+    },
+    clearMemory() {
+      return memoryProvider.reset()
     },
     workspaceRoot,
     runsDirectory,
@@ -505,8 +749,10 @@ export async function createUnifiedRuntime(options: UnifiedRecipeOptions = {}): 
       if (!disposing) {
         status = 'disposing'
         active?.controller.abort()
+        activeConsolidation?.controller.abort()
         disposing = (async () => {
           await active?.promise
+          await activeConsolidation?.promise.catch(() => {})
           await fiber.dispose()
           status = 'disposed'
         })()

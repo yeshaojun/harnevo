@@ -26,6 +26,7 @@ export type EvalApprovalPolicy =
   | 'deny_all'
   | 'allow_once_all'
   | 'allow_session_all'
+  | 'slow_allow_once'
   | 'allow_write_deny_exec'
   | 'deny_write_allow_exec'
 

@@ -123,10 +123,12 @@ export const evalClientSource = `
   }
 
   function setMainView(view) {
-    state.mainView = view === 'eval' ? 'eval' : 'chat';
+    state.mainView = view === 'eval' ? 'eval' : view === 'memory' ? 'memory' : 'chat';
     applyLayoutState();
     if (state.mainView === 'eval') {
       loadEvalRuns(true).catch((err) => showToast(err.message || '加载评测记录失败'));
+    } else if (state.mainView === 'memory') {
+      loadMemoryState(false).catch(() => {});
     }
   }
 

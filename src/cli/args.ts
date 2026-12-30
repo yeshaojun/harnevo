@@ -8,6 +8,10 @@
 
 import type { ContextStrategy } from '../plugins/context-managed/index.js'
 import {
+  normalizeMemoryMode,
+  type MemoryMode,
+} from '../plugins/memory-mindmem/index.js'
+import {
   normalizePermissionMode,
   type PermissionMode,
 } from '../plugins/permission/index.js'
@@ -20,6 +24,7 @@ export type ParsedCliCommand =
       harnessMode: HarnessMode
       permissionMode: PermissionMode
       contextStrategy?: ContextStrategy
+      memoryMode?: MemoryMode
       workspace?: string
       port?: number
       open: boolean
@@ -29,6 +34,7 @@ export type ParsedCliCommand =
       harnessMode: HarnessMode
       permissionMode: PermissionMode
       contextStrategy?: ContextStrategy
+      memoryMode?: MemoryMode
       workspace?: string
       resume?: string
     }
@@ -37,6 +43,7 @@ export type ParsedCliCommand =
       harnessMode: HarnessMode
       permissionMode: PermissionMode
       contextStrategy?: ContextStrategy
+      memoryMode?: MemoryMode
       workspace?: string
       prompt: string
     }
@@ -50,6 +57,7 @@ function parseContextStrategy(raw: string): ContextStrategy | null {
 
 const PERMISSION_USAGE_ERROR =
   '仅支持 ask、auto-edit、full-auto（兼容别名 read-only -> ask、coding -> full-auto）。'
+const MEMORY_USAGE_ERROR = '仅支持 off、fast、auto、mind。'
 
 /** 返回清晰简洁的 CLI 用法说明。 */
 export function formatCliUsage(): string {
@@ -58,9 +66,9 @@ export function formatCliUsage(): string {
     '',
     '用法:',
     '  harnevo [选项]                          启动本地网页工作台并自动打开浏览器（默认 ask，支持顶栏切换项目与权限）',
-    '  harnevo web [选项]                      同上，支持 --workspace/-C <目录>、--port/-p <端口>、--no-open、--permission/-P',
-    '  harnevo chat [--workspace/-C <目录>] [--permission <权限>] [--resume [id|latest]]  进入终端交互式 REPL',
-    '  harnevo run [--workspace/-C <目录>] [--permission <权限>] "<prompt>"  在终端执行单次问答并退出',
+    '  harnevo web [选项]                      同上，支持 --workspace/-C <目录>、--port/-p <端口>、--no-open、--permission/-P、--memory',
+    '  harnevo chat [--workspace/-C <目录>] [--permission <权限>] [--memory <档位>] [--resume [id|latest]]  进入终端交互式 REPL',
+    '  harnevo run [--workspace/-C <目录>] [--permission <权限>] [--memory <档位>] "<prompt>"  在终端执行单次问答并退出',
     '  harnevo --help                          显示此帮助信息',
     '',
     '权限模式 (--permission / -P，向下兼容 --mode / -m):',
@@ -69,17 +77,24 @@ export function formatCliUsage(): string {
     '  full-auto (兼容别名: coding)            工作区内读写与受控命令全自动放行（高危拦截底线始终开启）',
     '',
     '上下文策略 (--context):',
-    '  managed (默认)                          L1 工具输出微压缩 + L2 语义摘要 + 优雅收尾',
+    '  managed (默认)                          L1 工具输出微压缩 + L2 摘要 + 优雅收尾',
     '  basic                                   原始无损拼接对照基线（用于 A/B 实验）',
+    '',
+    '长期记忆模式 (--memory，按项目隔离存放在 runs/memory/):',
+    '  auto (默认)                             日常走 2ms 快路径，长程高噪或隐式触发时自动升档 Mind 推理与溯源反查',
+    '  fast                                    仅走 2ms 零额外 Token 快路径（结构化状态槽 + 词法检索）',
+    '  mind                                    每轮强制执行单步 Mind 推理与溯源反查（高隐式兑现精度）',
+    '  off                                     关闭长期记忆读写',
   ].join('\n')
 }
 
-/** 解析 web 模式可选参数（--port / -p / --no-open / --permission / -P / --mode / -m）。 */
+/** 解析 web 模式可选参数（--port / -p / --no-open / --permission / -P / --mode / -m / --context / --memory）。 */
 function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
   let port: number | undefined
   let open = true
   let permissionMode: PermissionMode = 'ask'
   let contextStrategy: ContextStrategy | undefined
+  let memoryMode: MemoryMode | undefined
   let workspace: string | undefined
 
   for (let i = 0; i < flagArgs.length; i++) {
@@ -119,6 +134,24 @@ function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
         return { mode: 'error', message: '参数 --context 仅支持 managed 或 basic。' }
       }
       contextStrategy = parsed
+      continue
+    }
+    if (arg === '--memory') {
+      const next = flagArgs[i + 1]
+      const parsed = next ? normalizeMemoryMode(next) : null
+      if (!parsed) {
+        return { mode: 'error', message: `参数 --memory ${MEMORY_USAGE_ERROR}` }
+      }
+      memoryMode = parsed
+      i += 1
+      continue
+    }
+    if (arg.startsWith('--memory=')) {
+      const parsed = normalizeMemoryMode(arg.slice('--memory='.length))
+      if (!parsed) {
+        return { mode: 'error', message: `参数 --memory ${MEMORY_USAGE_ERROR}` }
+      }
+      memoryMode = parsed
       continue
     }
     if (arg === '--permission' || arg === '-P' || arg === '--mode' || arg === '-m') {
@@ -179,21 +212,31 @@ function parseWebFlags(flagArgs: readonly string[]): ParsedCliCommand {
     harnessMode: toLegacyHarnessMode(permissionMode),
     permissionMode,
     ...(contextStrategy ? { contextStrategy } : {}),
+    ...(memoryMode ? { memoryMode } : {}),
     ...(workspace ? { workspace } : {}),
     ...(port !== undefined ? { port } : {}),
     open,
   }
 }
 
-/** 提取 `chat`/`run` 前置的 `--workspace` / `--permission` / `--mode` / `--context` 选项，返回剩余位置参数。 */
+/** 提取 `chat`/`run` 前置的 `--workspace` / `--permission` / `--mode` / `--context` / `--memory` 选项，返回剩余位置参数。 */
 function extractLeadingPermission(
   args: readonly string[],
   allowResume = false,
 ):
-  | { ok: true; permissionMode: PermissionMode; contextStrategy?: ContextStrategy; workspace?: string; resume?: string; rest: string[] }
+  | {
+      ok: true
+      permissionMode: PermissionMode
+      contextStrategy?: ContextStrategy
+      memoryMode?: MemoryMode
+      workspace?: string
+      resume?: string
+      rest: string[]
+    }
   | { ok: false; message: string } {
   let permissionMode: PermissionMode = 'ask'
   let contextStrategy: ContextStrategy | undefined
+  let memoryMode: MemoryMode | undefined
   let workspace: string | undefined
   let resume: string | undefined
   const rest: string[] = []
@@ -246,6 +289,21 @@ function extractLeadingPermission(
       i += 1
       continue
     }
+    if (arg === '--memory') {
+      const next = args[i + 1]
+      const parsed = next ? normalizeMemoryMode(next) : null
+      if (!parsed) return { ok: false, message: `参数 --memory ${MEMORY_USAGE_ERROR}` }
+      memoryMode = parsed
+      i += 2
+      continue
+    }
+    if (arg.startsWith('--memory=')) {
+      const parsed = normalizeMemoryMode(arg.slice('--memory='.length))
+      if (!parsed) return { ok: false, message: `参数 --memory ${MEMORY_USAGE_ERROR}` }
+      memoryMode = parsed
+      i += 1
+      continue
+    }
     if (arg === '--permission' || arg === '-P' || arg === '--mode' || arg === '-m') {
       const next = args[i + 1]
       const parsed = next ? normalizePermissionMode(next) : null
@@ -271,6 +329,7 @@ function extractLeadingPermission(
     ok: true,
     permissionMode,
     ...(contextStrategy ? { contextStrategy } : {}),
+    ...(memoryMode ? { memoryMode } : {}),
     ...(workspace ? { workspace } : {}),
     ...(resume ? { resume } : {}),
     rest,
@@ -314,6 +373,7 @@ export function parseCliArgs(rawArgs: readonly string[]): ParsedCliCommand {
       harnessMode: toLegacyHarnessMode(extracted.permissionMode),
       permissionMode: extracted.permissionMode,
       ...(extracted.contextStrategy ? { contextStrategy: extracted.contextStrategy } : {}),
+      ...(extracted.memoryMode ? { memoryMode: extracted.memoryMode } : {}),
       ...(extracted.workspace ? { workspace: extracted.workspace } : {}),
       ...(extracted.resume ? { resume: extracted.resume } : {}),
     }
@@ -331,6 +391,7 @@ export function parseCliArgs(rawArgs: readonly string[]): ParsedCliCommand {
       harnessMode: toLegacyHarnessMode(extracted.permissionMode),
       permissionMode: extracted.permissionMode,
       ...(extracted.contextStrategy ? { contextStrategy: extracted.contextStrategy } : {}),
+      ...(extracted.memoryMode ? { memoryMode: extracted.memoryMode } : {}),
       ...(extracted.workspace ? { workspace: extracted.workspace } : {}),
       prompt,
     }

@@ -17,6 +17,12 @@ import {
 } from '../eval/index.js'
 import { aggregateModelUsage, type LoopTraceRecord, type Message } from '../kernel/index.js'
 import type { ContextSnapshotStats, ContextStrategy } from '../plugins/context-managed/index.js'
+import type { EpisodicTurn, MemoryConsolidationResult, MemoryRecallResult } from '../plugins/memory-core/index.js'
+import {
+  AGENT_COLLAB_SCHEMA,
+  type MemoryMode,
+  type MemoryRuntimeSnapshot,
+} from '../plugins/memory-mindmem/index.js'
 import type {
   ApprovalDecision,
   ApprovalRequest,
@@ -53,11 +59,13 @@ import { listDiskTraces, readDiskTrace, summarizeTraceRecords } from './trace-st
 import type {
   ActiveRunSnapshot,
   ChatTurn,
+  MemoryRecallSummary,
   RunStage,
   SessionDetail,
   SessionSummary,
   TraceRoundDetail,
   TraceRoundSummary,
+  WebMemoryPayload,
   WorkbenchStateSnapshot,
   WorkbenchStreamEvent,
 } from './types.js'
@@ -89,6 +97,7 @@ export interface SessionManagerOptions {
   readonly mode?: HarnessMode
   readonly permissionMode?: PermissionMode
   readonly contextStrategy?: ContextStrategy
+  readonly memoryMode?: MemoryMode
   readonly workspaceRoot?: string
   readonly runsDirectory?: string
   readonly projectRegistryFilePath?: string
@@ -151,7 +160,7 @@ function formatTurnHint(stopReason: string, detail?: string): string | undefined
 export class WorkbenchSessionManager {
   private _workspaceRoot: string
   private _runsDirectory: string
-  private _evalsDirectory: string
+  private readonly _evalsDirectory: string
   private _sessionsDirectory: string
   private _projectId: string
   private _projectStorageMode: 'local' | 'isolated' = 'local'
@@ -167,6 +176,9 @@ export class WorkbenchSessionManager {
   private corruptedSessionFiles: string[] = []
   private currentPermissionMode: PermissionMode
   private readonly contextStrategy: ContextStrategy
+  private currentMemoryMode: MemoryMode | undefined
+  private lastMemoryRecall: MemoryRecallSummary | null = null
+  private memoryConsolidating = false
   private lastContextStats: ContextSnapshotStats | null = null
   private runtime: UnifiedRuntime | null = null
   private runtimeError: string | undefined
@@ -201,6 +213,7 @@ export class WorkbenchSessionManager {
     this.currentPermissionMode =
       options.permissionMode ?? (options.mode ? fromLegacyHarnessMode(options.mode) : 'ask')
     this.contextStrategy = options.contextStrategy ?? options.recipeOptions?.contextStrategy ?? 'managed'
+    this.currentMemoryMode = options.memoryMode ?? options.recipeOptions?.memory?.mode ?? options.recipeOptions?.memoryMode
     this._workspaceRoot = resolve(options.workspaceRoot ?? process.cwd())
     this.bootstrapWorkspaceRoot = this._workspaceRoot
     this._projectId = deriveProjectId(this._workspaceRoot)
@@ -241,7 +254,8 @@ export class WorkbenchSessionManager {
 
   /** 根据当前 `_workspaceRoot` 与 `_runsDirectory` 挂载 Runtime 并恢复磁盘持久化会话。 */
   private async mountActiveWorkspace(): Promise<void> {
-    this._evalsDirectory = join(this._runsDirectory, 'evals')
+    // Why: 评测中心展示的是 Harnevo Harness 自身的能力演进记录（bootstrap 工作区的 runs/evals/），
+    // 不应随用户切换到外部业务项目而被置空为 0。
     this._sessionsDirectory = join(this._runsDirectory, 'sessions')
     this.stateStore = new FileStateStore({
       directory: this._sessionsDirectory,
@@ -257,11 +271,29 @@ export class WorkbenchSessionManager {
       this.bootstrapWorkspaceRoot,
     ]
     try {
+      const baseMemoryOptions = this.options.recipeOptions?.memory
       this.runtime = await factory({
         ...this.options.recipeOptions,
         fallbackConfigRoots,
         permissionMode: this.currentPermissionMode,
         contextStrategy: this.contextStrategy,
+        ...(this.currentMemoryMode ? { memoryMode: this.currentMemoryMode } : {}),
+        ...(baseMemoryOptions || this.currentMemoryMode !== undefined || !this.options.recipeOptions?.model
+          ? {
+              memory: {
+                ...baseMemoryOptions,
+                ...(this.currentMemoryMode ? { mode: this.currentMemoryMode } : {}),
+                onRecall: (recallResult) => {
+                  this.handleMemoryRecall(recallResult)
+                  baseMemoryOptions?.onRecall?.(recallResult)
+                },
+                onConsolidate: (consolResult) => {
+                  this.handleMemoryConsolidate(consolResult)
+                  baseMemoryOptions?.onConsolidate?.(consolResult)
+                },
+              },
+            }
+          : {}),
         workspaceRoot: this._workspaceRoot,
         runsDirectory: this._runsDirectory,
         approvalHandler: (request, signal) => this.handleApprovalRequest(request, signal),
@@ -384,6 +416,8 @@ export class WorkbenchSessionManager {
       this.sessions.clear()
       this.liveTraces.clear()
       this.lastContextStats = null
+      this.lastMemoryRecall = null
+      this.memoryConsolidating = false
       this.activeTraceFileName = undefined
       this.eventHistory.length = 0
       // 强制安全降权：切换项目后自动回落至 ask 且清空一切会话授权
@@ -449,10 +483,21 @@ export class WorkbenchSessionManager {
       this.listEvals(),
     ])
     const permissionMode = this.permissionMode
+    const memSnap = this.runtime?.getMemorySnapshot()
     return {
       mode: toLegacyHarnessMode(permissionMode),
       permissionMode,
       contextStrategy: this.runtime?.contextStrategy ?? this.contextStrategy,
+      ...(memSnap
+        ? {
+            memoryMode: memSnap.mode,
+            memorySlotCount: memSnap.activeSlotCount,
+            memoryPendingCount: memSnap.pendingEpisodeCount,
+          }
+        : this.currentMemoryMode
+          ? { memoryMode: this.currentMemoryMode, memorySlotCount: 0, memoryPendingCount: 0 }
+          : { memorySlotCount: 0, memoryPendingCount: 0 }),
+      lastMemoryRecall: this.lastMemoryRecall ? { ...this.lastMemoryRecall } : null,
       contextStats: this.lastContextStats ? { ...this.lastContextStats } : null,
       sessionGrants: this.runtime ? [...this.runtime.listSessionGrants()] : [],
       pendingApproval: this.pendingApproval ? { ...this.pendingApproval.request } : null,
@@ -516,6 +561,169 @@ export class WorkbenchSessionManager {
       sessionGrants,
     })
     return { ok: true, mode, permissionMode: nextMode, toolNames, ...(budget ? { budget } : {}), sessionGrants }
+  }
+
+  private createFallbackMemorySnapshot(): MemoryRuntimeSnapshot {
+    return {
+      mode: this.currentMemoryMode ?? 'off',
+      schemaName: AGENT_COLLAB_SCHEMA.name,
+      episodeCount: 0,
+      pendingEpisodeCount: 0,
+      activeSlotCount: 0,
+      totalSlotCount: 0,
+      lastConsolidatedTurn: 0,
+      updatedAt: new Date(0).toISOString(),
+      entries: [],
+    }
+  }
+
+  private handleMemoryRecall(result: MemoryRecallResult): void {
+    const route = typeof result.debugMetadata?.route === 'string' ? result.debugMetadata.route : result.strategy
+    const routeReason =
+      typeof result.debugMetadata?.routeReason === 'string' ? result.debugMetadata.routeReason : undefined
+    const provenanceAddedIds = Array.isArray(result.debugMetadata?.provenanceAddedIds)
+      ? result.debugMetadata!.provenanceAddedIds.filter((x): x is string => typeof x === 'string')
+      : []
+
+    const summary: MemoryRecallSummary = {
+      strategy: result.strategy,
+      route,
+      ...(routeReason ? { routeReason } : {}),
+      selectedSlotIds: [...(result.selectedSlotIds ?? [])],
+      recalledEpisodeIds: result.recalledEpisodes.map((e) => e.id),
+      provenanceAddedIds,
+      ...(result.thinking ? { thinking: result.thinking } : {}),
+      latencyMs: result.latencyMs,
+      fallbackUsed: result.fallbackUsed,
+      ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+      updatedAt: new Date().toISOString(),
+    }
+    this.lastMemoryRecall = summary
+    this.publish({ type: 'memory_recall', recall: summary })
+  }
+
+  private handleMemoryConsolidate(_result: MemoryConsolidationResult): void {
+    if (!this.runtime) return
+    this.publish({ type: 'memory_changed', snapshot: this.runtime.getMemorySnapshot() })
+  }
+
+  /** 读取当前项目隔离的完整记忆白盒快照（含最近一次召回记录与巩固状态）。 */
+  getMemoryState(): WebMemoryPayload {
+    return {
+      snapshot: this.runtime ? this.runtime.getMemorySnapshot() : this.createFallbackMemorySnapshot(),
+      lastRecall: this.lastMemoryRecall ? { ...this.lastMemoryRecall } : null,
+      consolidating: this.memoryConsolidating,
+    }
+  }
+
+  /** 按稳定 ID 列表反查脱敏后的原始对话片段（供记忆面板点击溯源查看）。 */
+  getMemoryEpisodes(ids: readonly string[]): readonly EpisodicTurn[] {
+    if (!this.runtime) return []
+    const cleaned = ids
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0 && id.length <= 128)
+      .slice(0, 32)
+    if (cleaned.length === 0) return []
+    return this.runtime.getMemoryEpisodes(cleaned)
+  }
+
+  /** 空闲时切换长期记忆运行模式（off / fast / auto / mind）并广播 SSE。 */
+  setMemoryMode(nextMode: MemoryMode):
+    | { readonly ok: true; readonly mode: MemoryMode; readonly snapshot: MemoryRuntimeSnapshot }
+    | { readonly ok: false; readonly statusCode: number; readonly code: string; readonly message: string } {
+    if (this.disposed) {
+      return { ok: false, statusCode: 503, code: 'server_closing', message: '服务正在关闭，无法切换记忆模式。' }
+    }
+    if (this.activeRun || this.activeController || this.switchingProject) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: 'run_in_progress',
+        message: '任务执行期间禁止切换记忆模式，请等待完成或先点击停止。',
+      }
+    }
+    this.currentMemoryMode = nextMode
+    if (this.runtime) {
+      this.runtime.setMemoryMode(nextMode)
+    }
+    const snapshot = this.runtime ? this.runtime.getMemorySnapshot() : this.createFallbackMemorySnapshot()
+    this.publish({ type: 'memory_changed', snapshot })
+    return { ok: true, mode: nextMode, snapshot }
+  }
+
+  /** 手动立即触发一次长期记忆整理巩固（单飞互斥，不干扰主对话）。 */
+  async consolidateMemory(): Promise<
+    | { readonly ok: true; readonly result: MemoryConsolidationResult; readonly snapshot: MemoryRuntimeSnapshot }
+    | { readonly ok: false; readonly statusCode: number; readonly code: string; readonly message: string }
+  > {
+    if (this.disposed || !this.runtime) {
+      return {
+        ok: false,
+        statusCode: 503,
+        code: 'runtime_unavailable',
+        message: this.runtimeError ?? '运行时未就绪，无法执行记忆整理。',
+      }
+    }
+    if (this.switchingProject) {
+      return { ok: false, statusCode: 409, code: 'switching_project', message: '正在切换项目，请稍后重试。' }
+    }
+    if (this.memoryConsolidating) {
+      return { ok: false, statusCode: 409, code: 'consolidation_in_progress', message: '记忆正在整理中，请稍候。' }
+    }
+    this.memoryConsolidating = true
+    try {
+      const result = await this.runtime.consolidateMemory()
+      const snapshot = this.runtime.getMemorySnapshot()
+      this.publish({ type: 'memory_changed', snapshot })
+      return { ok: true, result, snapshot }
+    } catch (error) {
+      return {
+        ok: false,
+        statusCode: 500,
+        code: 'consolidation_failed',
+        message: error instanceof Error ? error.message : '记忆整理失败。',
+      }
+    } finally {
+      this.memoryConsolidating = false
+    }
+  }
+
+  /** 删除指定 ID 的单条记忆状态槽并原子落盘。 */
+  async deleteMemorySlot(slotId: string): Promise<
+    | { readonly ok: true; readonly deletedId: string; readonly snapshot: MemoryRuntimeSnapshot }
+    | { readonly ok: false; readonly statusCode: number; readonly code: string; readonly message: string }
+  > {
+    if (this.disposed || !this.runtime) {
+      return { ok: false, statusCode: 503, code: 'runtime_unavailable', message: '运行时未就绪。' }
+    }
+    if (this.activeRun || this.switchingProject) {
+      return { ok: false, statusCode: 409, code: 'run_in_progress', message: '任务运行期间请勿修改记忆状态槽。' }
+    }
+    const deleted = await this.runtime.deleteMemorySlot(slotId)
+    if (!deleted) {
+      return { ok: false, statusCode: 404, code: 'memory_slot_not_found', message: `未找到记忆状态槽 "${slotId}"。` }
+    }
+    const snapshot = this.runtime.getMemorySnapshot()
+    this.publish({ type: 'memory_changed', snapshot })
+    return { ok: true, deletedId: slotId, snapshot }
+  }
+
+  /** 清空当前项目的全部记忆状态槽与原始情节库。 */
+  async clearMemory(): Promise<
+    | { readonly ok: true; readonly snapshot: MemoryRuntimeSnapshot }
+    | { readonly ok: false; readonly statusCode: number; readonly code: string; readonly message: string }
+  > {
+    if (this.disposed || !this.runtime) {
+      return { ok: false, statusCode: 503, code: 'runtime_unavailable', message: '运行时未就绪。' }
+    }
+    if (this.activeRun || this.switchingProject) {
+      return { ok: false, statusCode: 409, code: 'run_in_progress', message: '任务运行期间禁止清空记忆。' }
+    }
+    await this.runtime.clearMemory()
+    this.lastMemoryRecall = null
+    const snapshot = this.runtime.getMemorySnapshot()
+    this.publish({ type: 'memory_changed', snapshot })
+    return { ok: true, snapshot }
   }
 
   /** 清空全部本会话免审批授权。 */
@@ -876,6 +1084,7 @@ export class WorkbenchSessionManager {
         const result = await runtime.runWithHistory(input, {
           signal: controller.signal,
           initialMessages: priorMessages,
+          sessionId: session.id,
         })
         const finishedAt = new Date().toISOString()
         const succeeded = result.stopReason === 'completed' && result.output.trim().length > 0
@@ -926,6 +1135,9 @@ export class WorkbenchSessionManager {
           ...(summary ? { summary } : {}),
           activeRun: null,
         })
+        if (succeeded && this.runtime) {
+          this.publish({ type: 'memory_changed', snapshot: this.runtime.getMemorySnapshot() })
+        }
       } catch (error) {
         const finishedAt = new Date().toISOString()
         const message = error instanceof Error ? error.message : '执行过程中出现未知错误。'
@@ -1228,6 +1440,8 @@ export class WorkbenchSessionManager {
       | Omit<Extract<WorkbenchStreamEvent, { type: 'approval_required' }>, 'id' | 'at'>
       | Omit<Extract<WorkbenchStreamEvent, { type: 'approval_resolved' }>, 'id' | 'at'>
       | Omit<Extract<WorkbenchStreamEvent, { type: 'context_stats' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'memory_changed' }>, 'id' | 'at'>
+      | Omit<Extract<WorkbenchStreamEvent, { type: 'memory_recall' }>, 'id' | 'at'>
       | Omit<Extract<WorkbenchStreamEvent, { type: 'text_delta' }>, 'id' | 'at'>
       | Omit<Extract<WorkbenchStreamEvent, { type: 'project_switched' }>, 'id' | 'at'>,
   ): void {

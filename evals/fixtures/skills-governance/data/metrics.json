@@ -1,0 +1,8 @@
+{
+  "release_channel": "stable-v3",
+  "items": [
+    { "region": "east", "revenue": 120 },
+    { "region": "west", "revenue": 230 },
+    { "region": "north", "revenue": 150 }
+  ]
+}

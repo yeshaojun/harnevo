@@ -7,6 +7,8 @@
 
 import type { LoopBudget, LoopTraceRecord, ModelUsage, StopReason, ThinkingMode } from '../kernel/index.js'
 import type { ContextSnapshotStats, ContextStrategy } from '../plugins/context-managed/index.js'
+import type { EpisodicTurn, MemoryConsolidationResult, MemoryStrategy } from '../plugins/memory-core/index.js'
+import type { MemoryMode, MemoryRuntimeSnapshot } from '../plugins/memory-mindmem/index.js'
 import type { ApprovalDecision, ApprovalRequest, PermissionMode } from '../plugins/permission/index.js'
 import type { NativeDirectoryPickResult, ProjectInfo } from '../plugins/project-registry/index.js'
 import type { SkillSummary } from '../plugins/skills/index.js'
@@ -159,6 +161,31 @@ export interface ActiveRunSnapshot {
   readonly streamingText?: string
 }
 
+/** 面向 Web 工作台与轨迹面板的脱敏在线记忆召回摘要。 */
+export interface MemoryRecallSummary {
+  readonly strategy: MemoryStrategy
+  readonly route: string
+  readonly routeReason?: string
+  readonly selectedSlotIds: readonly string[]
+  readonly recalledEpisodeIds: readonly string[]
+  readonly provenanceAddedIds: readonly string[]
+  readonly thinking?: string
+  readonly latencyMs: number
+  readonly fallbackUsed: boolean
+  readonly fallbackReason?: string
+  readonly updatedAt: string
+}
+
+/** GET /api/memory 响应载荷。 */
+export interface WebMemoryPayload {
+  readonly snapshot: MemoryRuntimeSnapshot
+  readonly lastRecall: MemoryRecallSummary | null
+  readonly consolidating: boolean
+}
+
+/** 供外部引用保留的记忆类型再导出辅助。 */
+export type _WebMemoryTypeRefs = EpisodicTurn | MemoryConsolidationResult
+
 /** 顶部状态栏与前端引导所需的工作区脱敏元信息。 */
 export interface WorkbenchStateSnapshot {
   /** 兼容历史双态摘要（read-only / coding），随 permissionMode 实时映射。 */
@@ -167,6 +194,14 @@ export interface WorkbenchStateSnapshot {
   readonly permissionMode: PermissionMode
   /** 当前生效的上下文管理策略（managed / basic）。 */
   readonly contextStrategy?: ContextStrategy
+  /** 当前生效的长期记忆模式（off / fast / auto / mind）。 */
+  readonly memoryMode?: MemoryMode
+  /** 当前项目已巩固的活跃记忆状态槽数量。 */
+  readonly memorySlotCount?: number
+  /** 当前项目待巩固的原始情节记录条数。 */
+  readonly memoryPendingCount?: number
+  /** 最近一次在线记忆召回的白盒摘要（尚未触发或已关闭时为 null）。 */
+  readonly lastMemoryRecall?: MemoryRecallSummary | null
   /** 最近一次上下文组装的白盒压缩统计快照（未运行或 basic 模式为 null）。 */
   readonly contextStats?: ContextSnapshotStats | null
   /** 当前已授予本会话免审批的工具名称列表。 */
@@ -281,6 +316,18 @@ export type WorkbenchStreamEvent =
     }
   | {
       readonly id: number
+      readonly type: 'memory_changed'
+      readonly at: string
+      readonly snapshot: MemoryRuntimeSnapshot
+    }
+  | {
+      readonly id: number
+      readonly type: 'memory_recall'
+      readonly at: string
+      readonly recall: MemoryRecallSummary
+    }
+  | {
+      readonly id: number
       readonly type: 'text_delta'
       readonly at: string
       readonly sessionId: string
@@ -303,6 +350,8 @@ export interface WorkbenchServerOptions {
   readonly permissionMode?: PermissionMode
   /** 上下文管理策略（默认 managed，可选 basic 对照）。 */
   readonly contextStrategy?: ContextStrategy
+  /** 长期记忆运行模式（off / fast / auto / mind）。 */
+  readonly memoryMode?: MemoryMode
   /** 绑定的工作区根目录，默认 process.cwd()。 */
   readonly workspaceRoot?: string
   /** 轨迹存储目录，默认自动按项目解析（已有本地 runs/ 沿用，否则隔离存 ~/.harnevo/projects/）。 */

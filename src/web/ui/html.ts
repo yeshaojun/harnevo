@@ -39,6 +39,10 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
         </div>
         <nav class="primary-nav" role="tablist" aria-label="主功能菜单">
           <button type="button" id="nav-chat-btn" class="nav-tab active" data-main-view="chat">对话与轨迹</button>
+          <button type="button" id="nav-memory-btn" class="nav-tab" data-main-view="memory">
+            <span>长期记忆</span>
+            <span id="nav-memory-count" class="nav-count">0</span>
+          </button>
           <button type="button" id="nav-eval-btn" class="nav-tab" data-main-view="eval">
             <span>评测中心</span>
             <span id="nav-eval-count" class="nav-count">0</span>
@@ -51,6 +55,15 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
             <option value="ask">逐次审批 (ask)</option>
             <option value="auto-edit">自动编辑 (auto-edit)</option>
             <option value="full-auto">全自动 (full-auto)</option>
+          </select>
+        </label>
+        <label class="memory-picker" data-mode="auto" title="长期记忆运行模式（按项目隔离于 runs/memory/，空闲时可实时切换）">
+          <span class="memory-picker-label">记忆</span>
+          <select id="memory-select" class="memory-select" aria-label="长期记忆模式选择">
+            <option value="auto">双路径 (auto)</option>
+            <option value="fast">快路径 (fast)</option>
+            <option value="mind">心智推理 (mind)</option>
+            <option value="off">关闭 (off)</option>
           </select>
         </label>
         <button type="button" id="grants-clear-btn" class="pill pill-mono pill-btn" style="display:none" title="点击清空本会话免审批授权"></button>
@@ -107,6 +120,24 @@ export function renderIndexHtml(payload: HtmlBootstrapPayload): string {
           </div>
         </div>
       </main>
+
+      <section id="memory-pane" class="memory-pane" style="display:none" aria-label="长期记忆白盒管理">
+        <aside id="memory-sidebar" class="memory-sidebar" aria-label="记忆统计与筛选"></aside>
+        <div class="memory-main">
+          <div class="memory-toolbar">
+            <div class="memory-toolbar-title">
+              <div class="memory-toolbar-heading">结构化长期记忆状态槽 (MindMem · 零向量化)</div>
+              <div class="memory-toolbar-sub">每轮对话结束后后台自动静默提取，按项目隔离存储于 runs/memory/，每条状态均带情境作用域 scope 与原始对话溯源</div>
+            </div>
+            <div class="memory-toolbar-actions">
+              <button type="button" id="memory-consolidate-btn" class="btn-memory-primary" title="平时每轮结束后会自动后台提取；若存在未消化尾差或需重试可手动触发">↻ 重新整理</button>
+              <button type="button" id="memory-refresh-btn" class="icon-btn" style="height:30px;padding:0 10px;" title="刷新记忆状态">↻ 刷新</button>
+              <button type="button" id="memory-clear-btn" class="btn-memory-danger" title="清空当前项目的记忆状态槽与原始情节库">清空本项目记忆</button>
+            </div>
+          </div>
+          <div id="memory-content" class="memory-scroll"></div>
+        </div>
+      </section>
 
       <section id="eval-pane" class="eval-pane" style="display:none" aria-label="评测中心与版本对比">
         <aside class="eval-sidebar" aria-label="历史评测列表">

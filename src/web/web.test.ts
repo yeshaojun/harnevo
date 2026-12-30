@@ -793,6 +793,37 @@ describe('web/server · end-to-end chat, trace, redaction & security contracts',
     try {
       await writeFile(join(projectA, 'only-in-a.txt'), 'SECRET_FROM_PROJECT_A\n')
       await writeFile(join(projectB, 'only-in-b.txt'), 'HELLO_FROM_PROJECT_B\n')
+      // 在启动工作区 A 下放置 1 条评测记录，验证切到外部项目 B 后评测中心依然可见（不归零）
+      const evalsDirA = join(projectA, 'runs', 'evals', 'eval-proj-a-01')
+      await mkdir(evalsDirA, { recursive: true })
+      await writeFile(
+        join(evalsDirA, 'summary.json'),
+        JSON.stringify({
+          meta: {
+            formatVersion: 1,
+            runId: 'eval-proj-a-01',
+            label: 'harnevo-baseline',
+            recipe: 'unified',
+            trialsPerTask: 1,
+            startedAt: '2026-12-28T00:00:00.000Z',
+            finishedAt: '2026-12-28T00:00:05.000Z',
+            durationMs: 5_000,
+          },
+          metrics: {
+            taskCount: 1,
+            totalTrials: 1,
+            passAt1: 1,
+            passAtK: 1,
+            passPowerK: 1,
+            averageScore: 1,
+            medianDurationMs: 500,
+            p95DurationMs: 500,
+            totalTokens: 1000,
+            stopReasons: { completed: 1 },
+          },
+          tasks: [],
+        }),
+      )
 
       let step = 0
       const transport = vi.fn<typeof fetch>(async (_url, init) => {
@@ -872,6 +903,10 @@ describe('web/server · end-to-end chat, trace, redaction & security contracts',
       }
       expect(switchedBody.state.permissionMode).toBe('ask')
       expect(switchedBody.state.projectStorageMode).toBe('isolated')
+      // 评测中心固定指向 Harnevo 启动仓库的 runs/evals/，切到外部项目时仍可见历史评测记录
+      expect(switchedBody.state.evalCount).toBe(1)
+      const evalsInB = await fetchJson<{ evals: Array<{ meta: { runId: string } }> }>(`${server.url}/api/evals`)
+      expect(evalsInB.evals.map(e => e.meta.runId)).toEqual(['eval-proj-a-01'])
 
       const sessionsInB = (await fetchJson<{ sessions: SessionSummary[] }>(`${server.url}/api/sessions`)).sessions
       expect(sessionsInB.some(s => s.id === sessA.id)).toBe(false)
@@ -916,5 +951,164 @@ describe('web/server · end-to-end chat, trace, redaction & security contracts',
       await rm(projectB, { recursive: true, force: true })
       await rm(fakeHome, { recursive: true, force: true })
     }
+  })
+
+  it('exposes whitebox memory APIs with token auth, consolidation, provenance episode lookup, mode switching, slot deletion, and clear', async () => {
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> }
+      const sys = body.messages[0]?.content ?? ''
+      const userMsg = body.messages.at(-1)?.content ?? ''
+      if (sys.includes('异步心智状态巩固器')) {
+        const epMatch = userMsg.match(/\[([^\s|\]]+)\s*\|/)
+        const epId = epMatch?.[1] ?? 'unknown'
+        return makeReply(
+          JSON.stringify({
+            operations: [
+              {
+                op: 'add',
+                dimension: 'shared.project_rules',
+                content: '所有生产 SQL 变更必须使用 gh-ost 并附带回滚脚本',
+                scope: '线上变更',
+                status: 'active',
+                epistemic: 'observed',
+                source_episode_ids: [epId],
+              },
+            ],
+          }),
+        )
+      }
+      return makeReply('已记录团队 DDL 变更红线。')
+    })
+
+    const server = await startWorkbenchServer({
+      workspaceRoot: root,
+      port: 0,
+      memoryMode: 'auto',
+      recipeOptions: {
+        memory: { mode: 'auto', autoConsolidateEveryTurns: 0 },
+        model: {
+          baseUrl: FAKE_BASE_URL,
+          apiKey: FAKE_KEY,
+          modelId: FAKE_MODEL,
+          reasoningEffort: 'high',
+          fetch: transport,
+        },
+      },
+    })
+    servers.push(server)
+
+    // 1. 首页 HTML 保留 CHK-001 既有菜单，同时包含长期记忆导航、顶栏选择器与记忆面板
+    const html = await (await fetch(`${server.url}/`)).text()
+    expect(html).toContain('id="nav-chat-btn"')
+    expect(html).toContain('id="nav-eval-btn"')
+    expect(html).toContain('id="nav-memory-btn"')
+    expect(html).toContain('id="memory-select"')
+    expect(html).toContain('id="memory-pane"')
+
+    // 2. 写接口严格校验 X-Harnevo-Token（无凭据返 403）与参数合法性（非法模式返 400）
+    expect((await fetch(`${server.url}/api/memory/mode`, { method: 'POST', body: '{"mode":"mind"}' })).status).toBe(403)
+    expect((await fetch(`${server.url}/api/memory/consolidate`, { method: 'POST', body: '{}' })).status).toBe(403)
+    expect((await fetch(`${server.url}/api/memory/clear`, { method: 'POST', body: '{}' })).status).toBe(403)
+    expect((await fetch(`${server.url}/api/memory/slots/s1`, { method: 'DELETE' })).status).toBe(403)
+
+    const badMode = await fetch(`${server.url}/api/memory/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+      body: JSON.stringify({ mode: 'invalid-mode' }),
+    })
+    expect(badMode.status).toBe(400)
+
+    // 3. 跑完第 1 轮对话后，GET /api/memory 应显示 2 条待巩固情节
+    const { sessions } = await fetchJson<{ sessions: SessionSummary[] }>(`${server.url}/api/sessions`)
+    const sid = sessions[0]!.id
+    const run1 = await fetch(`${server.url}/api/sessions/${sid}/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+      body: JSON.stringify({ input: '以后生产 SQL 变更一律走 gh-ost 且带回滚脚本，密钥 ' + FAKE_KEY }),
+    })
+    expect(run1.status).toBe(202)
+    await waitForIdle(server)
+
+    const beforeConsol = await fetchJson<{
+      snapshot: { mode: string; episodeCount: number; pendingEpisodeCount: number; activeSlotCount: number }
+    }>(`${server.url}/api/memory`)
+    expect(beforeConsol.snapshot.mode).toBe('auto')
+    expect(beforeConsol.snapshot.episodeCount).toBe(2)
+    expect(beforeConsol.snapshot.pendingEpisodeCount).toBe(2)
+    expect(beforeConsol.snapshot.activeSlotCount).toBe(0)
+
+    // 4. 手动触发 POST /api/memory/consolidate 巩固出 s1，并检验溯源原始对话脱敏反查
+    const consolResp = await fetch(`${server.url}/api/memory/consolidate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+      body: JSON.stringify({}),
+    })
+    expect(consolResp.status).toBe(200)
+    const consolData = (await consolResp.json()) as {
+      ok: boolean
+      snapshot: { activeSlotCount: number; pendingEpisodeCount: number; entries: Array<{ id: string; sourceEpisodeIds: string[] }> }
+    }
+    expect(consolData.ok).toBe(true)
+    expect(consolData.snapshot.activeSlotCount).toBe(1)
+    expect(consolData.snapshot.pendingEpisodeCount).toBe(0)
+    const srcIds = consolData.snapshot.entries[0]!.sourceEpisodeIds
+    expect(srcIds.length).toBeGreaterThan(0)
+
+    const epRes = await fetch(`${server.url}/api/memory/episodes?ids=${encodeURIComponent(srcIds.join(','))}`)
+    expect(epRes.status).toBe(200)
+    const epRaw = await epRes.text()
+    expect(epRaw).not.toContain(FAKE_KEY)
+    const epJson = JSON.parse(epRaw) as { episodes: Array<{ id: string; content: string }> }
+    expect(epJson.episodes).toHaveLength(1)
+    expect(epJson.episodes[0]?.content).toContain('gh-ost')
+
+    // 5. 跑第 2 轮对话触发快路径在线召回，GET /api/state 应返回 lastMemoryRecall
+    const run2 = await fetch(`${server.url}/api/sessions/${sid}/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+      body: JSON.stringify({ input: '帮我写订单表新增索引的迁移 SQL' }),
+    })
+    expect(run2.status).toBe(202)
+    await waitForIdle(server)
+
+    const stateAfter2 = await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)
+    expect(stateAfter2.memoryMode).toBe('auto')
+    expect(stateAfter2.memorySlotCount).toBe(1)
+    expect(stateAfter2.lastMemoryRecall?.route).toBe('fast')
+    expect(stateAfter2.lastMemoryRecall?.selectedSlotIds).toContain('s1')
+
+    // 6. 切换模式、删除单条槽位（含 404 检查）与清空记忆
+    const modeRes = await fetch(`${server.url}/api/memory/mode`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+      body: JSON.stringify({ mode: 'mind' }),
+    })
+    expect(modeRes.status).toBe(200)
+    expect((await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)).memoryMode).toBe('mind')
+
+    const delMissing = await fetch(`${server.url}/api/memory/slots/s999`, {
+      method: 'DELETE',
+      headers: { 'X-Harnevo-Token': server.sessionToken },
+    })
+    expect(delMissing.status).toBe(404)
+
+    const delOk = await fetch(`${server.url}/api/memory/slots/s1`, {
+      method: 'DELETE',
+      headers: { 'X-Harnevo-Token': server.sessionToken },
+    })
+    expect(delOk.status).toBe(200)
+    expect((await fetchJson<WorkbenchStateSnapshot>(`${server.url}/api/state`)).memorySlotCount).toBe(0)
+
+    const clearRes = await fetch(`${server.url}/api/memory/clear`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harnevo-Token': server.sessionToken },
+      body: JSON.stringify({}),
+    })
+    expect(clearRes.status).toBe(200)
+    const afterClear = await fetchJson<{ snapshot: { episodeCount: number; totalSlotCount: number } }>(
+      `${server.url}/api/memory`,
+    )
+    expect(afterClear.snapshot.episodeCount).toBe(0)
+    expect(afterClear.snapshot.totalSlotCount).toBe(0)
   })
 })

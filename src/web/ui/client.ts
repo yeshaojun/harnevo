@@ -7,6 +7,7 @@
 
 import { evalClientSource } from './eval-client.js'
 import { browserMarkdownSource } from './markdown.js'
+import { memoryClientSource } from './memory-client.js'
 
 export const workbenchClientScript = `(function () {
   'use strict';
@@ -50,6 +51,13 @@ export const workbenchClientScript = `(function () {
     projectModalOpen: false,
     browserOpen: false,
     browserData: null,
+    memoryData: null,
+    memoryFamilyFilter: 'all',
+    memoryStatusFilter: 'all',
+    memorySearchQuery: '',
+    expandedMemorySlots: new Set(),
+    memoryEpisodesCache: new Map(),
+    memoryConsolidatingUi: false,
   };
 
   const els = {
@@ -71,6 +79,7 @@ export const workbenchClientScript = `(function () {
     browserEntryList: document.getElementById('browser-entry-list'),
     projectList: document.getElementById('project-list'),
     permissionSelect: document.getElementById('permission-select'),
+    memorySelect: document.getElementById('memory-select'),
     grantsClearBtn: document.getElementById('grants-clear-btn'),
     statusDot: document.getElementById('status-dot'),
     statusText: document.getElementById('status-text'),
@@ -99,8 +108,15 @@ export const workbenchClientScript = `(function () {
     copyTraceBtn: document.getElementById('copy-trace-btn'),
     toast: document.getElementById('toast'),
     navChatBtn: document.getElementById('nav-chat-btn'),
+    navMemoryBtn: document.getElementById('nav-memory-btn'),
+    navMemoryCount: document.getElementById('nav-memory-count'),
     navEvalBtn: document.getElementById('nav-eval-btn'),
     navEvalCount: document.getElementById('nav-eval-count'),
+    memorySidebar: document.getElementById('memory-sidebar'),
+    memoryContent: document.getElementById('memory-content'),
+    memoryConsolidateBtn: document.getElementById('memory-consolidate-btn'),
+    memoryRefreshBtn: document.getElementById('memory-refresh-btn'),
+    memoryClearBtn: document.getElementById('memory-clear-btn'),
     evalRefreshBtn: document.getElementById('eval-refresh-btn'),
     evalRunList: document.getElementById('eval-run-list'),
     evalSubDetailBtn: document.getElementById('eval-sub-detail-btn'),
@@ -262,6 +278,7 @@ export const workbenchClientScript = `(function () {
     els.workspace.dataset.mobileView = state.mobileView;
     els.workspace.dataset.mainView = state.mainView;
     if (els.navChatBtn) els.navChatBtn.classList.toggle('active', state.mainView === 'chat');
+    if (els.navMemoryBtn) els.navMemoryBtn.classList.toggle('active', state.mainView === 'memory');
     if (els.navEvalBtn) els.navEvalBtn.classList.toggle('active', state.mainView === 'eval');
     document.querySelectorAll('.mobile-tab').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.view === state.mobileView);
@@ -279,6 +296,16 @@ export const workbenchClientScript = `(function () {
     if (!info) return;
     if (els.navEvalCount && typeof info.evalCount === 'number') {
       els.navEvalCount.textContent = String(info.evalCount);
+    }
+    if (els.navMemoryCount && typeof info.memorySlotCount === 'number') {
+      els.navMemoryCount.textContent = String(info.memorySlotCount);
+    }
+    if (els.memorySelect) {
+      const memMode = info.memoryMode || 'auto';
+      els.memorySelect.value = memMode;
+      els.memorySelect.disabled = Boolean(info.activeRun);
+      const picker = els.memorySelect.closest('.memory-picker');
+      if (picker) picker.setAttribute('data-mode', memMode);
     }
     const branchLabel = info.gitBranch ? ' (' + info.gitBranch + ')' : '';
     els.workspaceBadge.textContent = info.workspaceName + branchLabel + ' ▾';
@@ -752,6 +779,7 @@ export const workbenchClientScript = `(function () {
         '<div class="metric-box" title="' + escapeHtml(formatTokenTooltip(s.usage)) + '"><div class="metric-label">Token 总量</div><div class="metric-value">' + escapeHtml(tokenMainValue) + '</div>' + (tokenSubMeta ? '<div class="metric-sub" style="font-size:11px;color:var(--text-muted);margin-top:2px;">' + escapeHtml(tokenSubMeta) + '</div>' : '') + '</div>' +
         '<div class="metric-box" title="' + escapeHtml(formatTokenTooltip(s.usage)) + '"><div class="metric-label">缓存命中</div><div class="metric-value">' + escapeHtml(cacheMainValue) + '</div>' + (cacheSubMeta ? '<div class="metric-sub" style="font-size:11px;color:var(--text-muted);margin-top:2px;">' + escapeHtml(cacheSubMeta) + '</div>' : '') + '</div>' +
       '</div>' +
+      renderInspectorMemoryCard(detail) +
       incompleteHtml;
 
     if (state.inspectorMode === 'json') {
@@ -1090,6 +1118,9 @@ export const workbenchClientScript = `(function () {
       state.selectedRoundId = null;
       state.evalDetailCache.clear();
       state.evalComparison = null;
+      state.memoryData = null;
+      state.expandedMemorySlots.clear();
+      state.memoryEpisodesCache.clear();
       closeProjectModal();
       reloadActiveProjectData().then(() => {
         showToast('已切换项目：' + (ev.project && ev.project.name ? ev.project.name : ev.state.workspaceName) + '（权限已安全回落为 ask）');
@@ -1136,6 +1167,27 @@ export const workbenchClientScript = `(function () {
     if (ev.type === 'context_stats') {
       state.info.contextStats = ev.stats;
       renderTopbar();
+      return;
+    }
+
+    if (ev.type === 'memory_changed') {
+      if (ev.snapshot) {
+        if (state.memoryData) state.memoryData.snapshot = ev.snapshot;
+        else state.memoryData = { snapshot: ev.snapshot, lastRecall: state.info ? state.info.lastMemoryRecall : null, consolidating: false };
+        state.info.memoryMode = ev.snapshot.mode;
+        state.info.memorySlotCount = ev.snapshot.activeSlotCount;
+        state.info.memoryPendingCount = ev.snapshot.pendingEpisodeCount;
+      }
+      renderTopbar();
+      if (state.mainView === 'memory') renderMemoryCenter();
+      return;
+    }
+
+    if (ev.type === 'memory_recall') {
+      state.info.lastMemoryRecall = ev.recall || null;
+      if (state.memoryData) state.memoryData.lastRecall = ev.recall || null;
+      renderInspector();
+      if (state.mainView === 'memory') renderMemoryCenter();
       return;
     }
 
@@ -1265,6 +1317,8 @@ export const workbenchClientScript = `(function () {
     renderInspector();
     if (state.mainView === 'eval') {
       loadEvalRuns(true).catch(() => {});
+    } else if (state.mainView === 'memory') {
+      loadMemoryState(true).catch(() => {});
     }
   }
 
@@ -1388,6 +1442,9 @@ export const workbenchClientScript = `(function () {
       state.selectedRoundId = null;
       state.evalDetailCache.clear();
       state.evalComparison = null;
+      state.memoryData = null;
+      state.expandedMemorySlots.clear();
+      state.memoryEpisodesCache.clear();
       closeProjectModal();
       await reloadActiveProjectData();
       showToast('已切换到项目：' + res.project.name + '（权限已重置为 ask）');
@@ -1493,12 +1550,36 @@ export const workbenchClientScript = `(function () {
         if (next) changePermissionMode(next);
       });
     }
+    if (els.memorySelect) {
+      els.memorySelect.addEventListener('change', (e) => {
+        const next = e.target && e.target.value;
+        if (next) changeMemoryMode(next);
+      });
+    }
     if (els.grantsClearBtn) {
       els.grantsClearBtn.addEventListener('click', clearSessionGrants);
     }
 
     if (els.navChatBtn) els.navChatBtn.addEventListener('click', () => setMainView('chat'));
+    if (els.navMemoryBtn) els.navMemoryBtn.addEventListener('click', () => setMainView('memory'));
     if (els.navEvalBtn) els.navEvalBtn.addEventListener('click', () => setMainView('eval'));
+    if (els.memoryConsolidateBtn) {
+      els.memoryConsolidateBtn.addEventListener('click', () => {
+        consolidateMemoryNow();
+      });
+    }
+    if (els.memoryRefreshBtn) {
+      els.memoryRefreshBtn.addEventListener('click', () => {
+        loadMemoryState(false)
+          .then(() => showToast('已刷新长期记忆状态'))
+          .catch(() => {});
+      });
+    }
+    if (els.memoryClearBtn) {
+      els.memoryClearBtn.addEventListener('click', () => {
+        clearAllMemory();
+      });
+    }
     if (els.evalRefreshBtn) {
       els.evalRefreshBtn.addEventListener('click', () => {
         loadEvalRuns(true)
@@ -1783,6 +1864,37 @@ export const workbenchClientScript = `(function () {
         renderEvalCenter();
         return;
       }
+
+      // 长期记忆面板交互委托
+      const memFamilyChip = target.closest('[data-mem-family]');
+      if (memFamilyChip) {
+        state.memoryFamilyFilter = memFamilyChip.getAttribute('data-mem-family') || 'all';
+        renderMemoryCenter();
+        return;
+      }
+
+      const memStatusChip = target.closest('[data-mem-status]');
+      if (memStatusChip) {
+        state.memoryStatusFilter = memStatusChip.getAttribute('data-mem-status') || 'all';
+        renderMemoryCenter();
+        return;
+      }
+
+      const memProvBtn = target.closest('[data-mem-prov-slot]');
+      if (memProvBtn) {
+        const slotId = memProvBtn.getAttribute('data-mem-prov-slot');
+        const rawIds = memProvBtn.getAttribute('data-mem-prov-ids') || '';
+        const ids = rawIds ? rawIds.split(',').filter(Boolean) : [];
+        if (slotId) await toggleSlotProvenance(slotId, ids);
+        return;
+      }
+
+      const memDelBtn = target.closest('[data-mem-delete-slot]');
+      if (memDelBtn) {
+        const slotId = memDelBtn.getAttribute('data-mem-delete-slot');
+        if (slotId) await deleteMemorySlotById(slotId);
+        return;
+      }
     });
 
     // 右栏宽度拖拽调节
@@ -1809,6 +1921,7 @@ export const workbenchClientScript = `(function () {
   }
 
   ${evalClientSource}
+  ${memoryClientSource}
 
   initTheme();
   applyLayoutState();

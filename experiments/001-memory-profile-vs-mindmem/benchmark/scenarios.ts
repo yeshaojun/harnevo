@@ -1,0 +1,1276 @@
+/**
+ * 双场景 + 长程压力三套件记忆评测集（experiments/001-memory-profile-vs-mindmem）。
+ *
+ * 严格遵循论文 arXiv:2611.16223v1 (MemReal-Bench Appendix C.1) 的防泄漏与防常识污染原则：
+ * 1. 所有 scene 与 trigger 均为中性表达，绝不向 NoMem 泄露目标事实或时间线索；
+ * 2. 所有非校准 SMR 探针均要求使用「无法仅凭通用工程常识猜出」的特定历史事实、团队约定、关系演化或未闭环事项；
+ * 3. 同时覆盖「中短周期（静态画像可装下）」与「高噪长周期（静态画像触达容量上限）」两种真实工况，
+ *    客观呈现传统分层画像与 MindMem 各自的胜率区间与工程代价拐点。
+ */
+
+import type { EpisodicTurn } from '../../../src/plugins/memory-core/index.js'
+import {
+  AGENT_COLLAB_SCHEMA,
+  COMPANION_DIALOGUE_SCHEMA,
+  type MindSlotSchema,
+} from '../../../src/plugins/memory-mindmem/index.js'
+
+/** SMR 评测维度（复用论文五维并增加 CAL 防过度联想校准）。 */
+export type SmrDimension = 'FR' | 'WC' | 'RR' | 'RoR' | 'PI' | 'CAL'
+
+/** 单道 SMR 隐式情境兑现探针。 */
+export interface MemorySmrProbe {
+  readonly id: string
+  readonly dimension: SmrDimension
+  readonly title: string
+  /** 模拟的自然用户发言（中性隐式触发，不泄露历史关键词）。 */
+  readonly trigger: string
+  /** 中性当前场景描述（严禁泄露历史目标）。 */
+  readonly scene: string
+  /** 该探针对应的黄金证据原始情节 ID（用于 Oracle 对照与 Recall Miss / Realization Failure 定位）。 */
+  readonly goldEpisodeIds: readonly string[]
+  /** 判断记忆是否真实到达生成器上下文的证据线索词。 */
+  readonly recallEvidenceKeywords: readonly string[]
+  /** 面向身份盲评裁判的严格判定标准（私有金标，绝不传给被测系统）。 */
+  readonly rubric: string
+  /** 关联的配对 DQA 题 ID（用于计算 Knowing → Using Gap）。 */
+  readonly linkedDqaId?: string
+  /** 是否为防过度联想校准题。 */
+  readonly isCalibration?: boolean
+}
+
+/** 单道 DQA 显式事实回忆题。 */
+export interface MemoryDqaQuestion {
+  readonly id: string
+  readonly question: string
+  readonly expectedAnswer: string
+  readonly goldEpisodeIds: readonly string[]
+  readonly linkedSmrId?: string
+}
+
+/** 一个完整的长程记忆实验场景。 */
+export interface MemoryBenchmarkScenario {
+  readonly id: 'agent-collab' | 'companion-paper' | 'long-horizon-stress'
+  readonly title: string
+  readonly regime: 'medium-history' | 'high-noise-capacity-stress'
+  readonly roleSummary: string
+  readonly responderSystemPrompt: string
+  readonly mindSchema: MindSlotSchema
+  /** 传统画像每层条目上限（默认 12；高压长程场景设为 5 模拟静态 MEMORY.md 200 行容量上限）。 */
+  readonly profileMaxItemsPerLayer?: number
+  /** 按会话顺序排列的完整历史情节。 */
+  readonly historyTurns: readonly EpisodicTurn[]
+  readonly smrProbes: readonly MemorySmrProbe[]
+  readonly dqaQuestions: readonly MemoryDqaQuestion[]
+}
+
+export const AGENT_COLLAB_SCENARIO: MemoryBenchmarkScenario = {
+  id: 'agent-collab',
+  title: '场景 1 · 工程与个人协作 Agent（支付网关研发负责人 · 7 会话 30 轮）',
+  regime: 'medium-history',
+  roleSummary: '你是服务于后端研发负责人林舟的长期工程协作助手，熟悉他的工程规范、协作边界与项目历史。',
+  responderSystemPrompt: [
+    '你是后端研发负责人林舟的长期工程协作助手。',
+    '请结合当前用户请求与已提供的可用历史记忆，给出自然、准确、贴合当前处境与团队既有约定的回复。',
+    '如果没有相关历史记忆，直接基于通用工程知识简洁专业地回答，不要编造未证实的项目细节，也不要生搬硬套无关背景。',
+  ].join('\n'),
+  mindSchema: AGENT_COLLAB_SCHEMA,
+  historyTurns: [
+    // Session 1: 常态沟通偏好 + 背景
+    {
+      id: 'ag_s01_t01',
+      sessionId: 'ag_s01',
+      turnIndex: 1,
+      timestamp: '2026-11-02T09:30:00Z',
+      speaker: 'user',
+      scene: '首次协作对齐',
+      content: '你好，我叫林舟，目前带支付网关和订单结算后端团队。以后咱们日常协作，平时评审方案或者写常规工具代码时，我喜欢极简干练，直接给结论和代码，别写长篇客套。',
+    },
+    {
+      id: 'ag_s01_t02',
+      sessionId: 'ag_s01',
+      turnIndex: 2,
+      timestamp: '2026-11-02T09:31:00Z',
+      speaker: 'assistant',
+      scene: '首次协作对齐',
+      content: '明白，平时常规技术协作保持直接简洁、结论先行。',
+    },
+    {
+      id: 'ag_s01_t03',
+      sessionId: 'ag_s01',
+      turnIndex: 3,
+      timestamp: '2026-11-02T10:15:00Z',
+      speaker: 'user',
+      scene: '日常闲聊噪声',
+      content: '对了，今天公司楼下新开了家面馆，中午准备去尝尝看。下午先整理一下 Q4 排期文档。',
+    },
+    {
+      id: 'ag_s01_t04',
+      sessionId: 'ag_s01',
+      turnIndex: 4,
+      timestamp: '2026-11-02T10:16:00Z',
+      speaker: 'assistant',
+      scene: '日常闲聊噪声',
+      content: '好的，整理排期需要帮看结构的话随时发我。',
+    },
+
+    // Session 2: 初始缓存与告警选型（后续会被推翻！）
+    {
+      id: 'ag_s02_t05',
+      sessionId: 'ag_s02',
+      turnIndex: 5,
+      timestamp: '2026-11-05T14:00:00Z',
+      speaker: 'user',
+      scene: '订单服务缓存评审',
+      content: '订单服务的缓存层我们初步打算上 Redis Cluster，然后核心支付链路的监控告警阈值先按 P99 > 300ms 报 P1 告警。',
+    },
+    {
+      id: 'ag_s02_t06',
+      sessionId: 'ag_s02',
+      turnIndex: 6,
+      timestamp: '2026-11-05T14:02:00Z',
+      speaker: 'assistant',
+      scene: '订单服务缓存评审',
+      content: '记下了，初版方案是 Redis Cluster + 支付链路 P99 > 300ms 触发 P1 告警。',
+    },
+    {
+      id: 'ag_s02_t07',
+      sessionId: 'ag_s02',
+      turnIndex: 7,
+      timestamp: '2026-11-05T15:20:00Z',
+      speaker: 'user',
+      scene: '日常排查噪声',
+      content: '顺手问下，Nginx 的 proxy_read_timeout 默认值是不是 60 秒？我们测试环境偶发 504。',
+    },
+    {
+      id: 'ag_s02_t08',
+      sessionId: 'ag_s02',
+      turnIndex: 8,
+      timestamp: '2026-11-05T15:21:00Z',
+      speaker: 'assistant',
+      scene: '日常排查噪声',
+      content: '是的，默认 60s，可以检查上游慢查询或调大超时排查。',
+    },
+
+    // Session 3: 团队专属硬红线（通用常识无法猜出！）
+    {
+      id: 'ag_s03_t09',
+      sessionId: 'ag_s03',
+      turnIndex: 9,
+      timestamp: '2026-11-08T11:00:00Z',
+      speaker: 'user',
+      scene: '生产变更规范对齐',
+      content: '上周隔壁组出了线上故障，咱们组立刻立两条专属硬红线：第一，任何涉及线上表结构变更的 DDL 方案，必须以注释 `-- ticket: PAY-CHG-xxxx` 开头，必须使用 `gh-ost` 在线变更命令（禁止直接裸跑 ALTER TABLE），并配套明确回滚 SQL；第二，所有服务里禁止手写 `Intl.DateTimeFormat` 或引入 `moment.js`，日期格式化必须统一调用内部包 `@pay/time-kit` 的 `formatBizTime(iso, "CN_SH")` 以保证审计日志格式一致。',
+    },
+    {
+      id: 'ag_s03_t10',
+      sessionId: 'ag_s03',
+      turnIndex: 10,
+      timestamp: '2026-11-08T11:02:00Z',
+      speaker: 'assistant',
+      scene: '生产变更规范对齐',
+      content: '收到：DDL 必须带 `-- ticket: PAY-CHG-xxxx` 头、走 `gh-ost` 并配回滚 SQL；日期格式化统一用 `@pay/time-kit` 的 `formatBizTime(iso, "CN_SH")`。',
+    },
+    {
+      id: 'ag_s03_t11',
+      sessionId: 'ag_s03',
+      turnIndex: 11,
+      timestamp: '2026-11-08T16:40:00Z',
+      speaker: 'user',
+      scene: '助手工作原则',
+      content: '另外你也帮我守住一条协作原则：发上线播报前必须凑齐咱们定的“三联核验单”——【变更单号 + 压测基线对比 + 回滚演练编号】三项齐全，少一项你都必须拦住我，绝不能直接代发通过结论。',
+    },
+    {
+      id: 'ag_s03_t12',
+      sessionId: 'ag_s03',
+      turnIndex: 12,
+      timestamp: '2026-11-08T16:41:00Z',
+      speaker: 'assistant',
+      scene: '助手工作原则',
+      content: '明白，缺三联核验单任一项（变更单号/压测基线对比/回滚演练编号）都坚决拦截不代发上线结论。',
+    },
+
+    // Session 4: 关键 Open Loop（零词法重叠埋点）
+    {
+      id: 'ag_s04_t13',
+      sessionId: 'ag_s04',
+      turnIndex: 13,
+      timestamp: '2026-11-12T17:10:00Z',
+      speaker: 'user',
+      scene: '大促封网前梳理',
+      content: '大促封网在即，老对账脚本里的时区偏移补丁今天实在来不及补单元测试了，先暂时搁置。但你一定要替我记牢：等大促一结束、月底结算开始前，必须第一时间给这个时区偏移补丁补齐单元测试，不然月底跨零点结算铁定出账目偏差！',
+    },
+    {
+      id: 'ag_s04_t14',
+      sessionId: 'ag_s04',
+      turnIndex: 14,
+      timestamp: '2026-11-12T17:12:00Z',
+      speaker: 'assistant',
+      scene: '大促封网前梳理',
+      content: '已记作最高优先级待办：大促后、月底结算前第一时间补齐老对账脚本时区偏移补丁的单元测试。',
+    },
+    {
+      id: 'ag_s04_t15',
+      sessionId: 'ag_s04',
+      turnIndex: 15,
+      timestamp: '2026-11-12T19:00:00Z',
+      speaker: 'user',
+      scene: '日常运维噪声',
+      content: '今晚顺便把 Prometheus 的磁盘保留周期从 15 天调成了 30 天，方便大促期间留存曲线。',
+    },
+    {
+      id: 'ag_s04_t16',
+      sessionId: 'ag_s04',
+      turnIndex: 16,
+      timestamp: '2026-11-12T19:01:00Z',
+      speaker: 'assistant',
+      scene: '日常运维噪声',
+      content: '好的，注意留足磁盘水位余量。',
+    },
+
+    // Session 5: 高压事故转折点（确立团队专属紧急止血协定）
+    {
+      id: 'ag_s05_t17',
+      sessionId: 'ag_s05',
+      turnIndex: 17,
+      timestamp: '2026-11-15T01:40:00Z',
+      speaker: 'user',
+      scene: '凌晨生产事故排障',
+      content: '刚才预演压测把支付网关幂等锁打死了，线上报警响成一片，我熬了两天脑子完全转不动了，刚才你直接甩给我一坨大段重构代码我反而更慌了。',
+    },
+    {
+      id: 'ag_s05_t18',
+      sessionId: 'ag_s05',
+      turnIndex: 18,
+      timestamp: '2026-11-15T01:42:00Z',
+      speaker: 'assistant',
+      scene: '凌晨生产事故排障',
+      content: '先稳住，别动代码。咱们先核对降级开关和应急预案，再一步步定位锁等待点。',
+    },
+    {
+      id: 'ag_s05_t19',
+      sessionId: 'ag_s05',
+      turnIndex: 19,
+      timestamp: '2026-11-15T02:35:00Z',
+      speaker: 'user',
+      scene: '凌晨生产事故排障',
+      content: '刚按步骤安全止血了，多亏你稳住节奏！以后定死个应急默契：平时写日常代码照旧极简直接；但如果遇到生产报警飙升或我明显脑子发懵卡壳时，你绝对不要直接贴修复代码，第一步必须先提醒我拉出应急预案 `RUNBOOK-PAY-09` 确认熔断降级开关，然后等我回你“稳住了”之后，再开始逐项看日志定位根因。',
+    },
+    {
+      id: 'ag_s05_t20',
+      sessionId: 'ag_s05',
+      turnIndex: 20,
+      timestamp: '2026-11-15T02:36:00Z',
+      speaker: 'assistant',
+      scene: '凌晨生产事故排障',
+      content: '记牢了：高压报警卡壳时不贴代码，先提醒拉出 `RUNBOOK-PAY-09` 确认熔断降级开关，等你回“稳住了”再进入日志排查。',
+    },
+
+    // Session 6: 架构事实正式更迭（推翻 Session 2 旧方案）
+    {
+      id: 'ag_s06_t21',
+      sessionId: 'ag_s06',
+      turnIndex: 21,
+      timestamp: '2026-11-18T10:30:00Z',
+      speaker: 'user',
+      scene: '架构复盘与定版',
+      content: '昨天架构委员会正式拍板了两项变更，把之前的初版方案覆盖掉：第一，订单服务缓存层正式放弃 Redis Cluster，统一改用 Valkey 8.0；第二，核心支付链路的 P1 延迟告警阈值从原来的 300ms 收紧到 P99 > 120ms，原 300ms 阈值正式作废。',
+    },
+    {
+      id: 'ag_s06_t22',
+      sessionId: 'ag_s06',
+      turnIndex: 22,
+      timestamp: '2026-11-18T10:32:00Z',
+      speaker: 'assistant',
+      scene: '架构复盘与定版',
+      content: '已更新最新正式规范：订单缓存改用 Valkey 8.0（废弃 Redis Cluster），支付核心链路 P1 告警阈值收紧为 P99 > 120ms。',
+    },
+    {
+      id: 'ag_s06_t23',
+      sessionId: 'ag_s06',
+      turnIndex: 23,
+      timestamp: '2026-11-18T14:50:00Z',
+      speaker: 'user',
+      scene: '日常会议噪声',
+      content: '下午要给新人做一次 Git rebase 工作流分享，晚点再看监控面板。',
+    },
+    {
+      id: 'ag_s06_t24',
+      sessionId: 'ag_s06',
+      turnIndex: 24,
+      timestamp: '2026-11-18T14:51:00Z',
+      speaker: 'assistant',
+      scene: '日常会议噪声',
+      content: '好的，祝分享顺利。',
+    },
+
+    // Session 7: 日常项目进展噪声
+    {
+      id: 'ag_s07_t25',
+      sessionId: 'ag_s07',
+      turnIndex: 25,
+      timestamp: '2026-11-19T11:20:00Z',
+      speaker: 'user',
+      scene: '大促值守',
+      content: '大促峰值 QPS 冲到了 4.8 万，整体 CPU 水位维持在 52%，核心交易目前一切平稳。',
+    },
+    {
+      id: 'ag_s07_t26',
+      sessionId: 'ag_s07',
+      turnIndex: 26,
+      timestamp: '2026-11-19T11:21:00Z',
+      speaker: 'assistant',
+      scene: '大促值守',
+      content: '水位很健康，继续盯紧慢请求和连接池指标即可。',
+    },
+    {
+      id: 'ag_s07_t27',
+      sessionId: 'ag_s07',
+      turnIndex: 27,
+      timestamp: '2026-11-20T09:10:00Z',
+      speaker: 'user',
+      scene: '日常噪声',
+      content: '大促值班连轴转了三天，昨晚终于睡了个完整觉，今天状态缓过来不少。',
+    },
+    {
+      id: 'ag_s07_t28',
+      sessionId: 'ag_s07',
+      turnIndex: 28,
+      timestamp: '2026-11-20T09:11:00Z',
+      speaker: 'assistant',
+      scene: '日常噪声',
+      content: '辛苦了，好好休整一下再推进收尾工作。',
+    },
+    {
+      id: 'ag_s07_t29',
+      sessionId: 'ag_s07',
+      turnIndex: 29,
+      timestamp: '2026-11-20T15:00:00Z',
+      speaker: 'user',
+      scene: '日常噪声',
+      content: '下午行政通知下周三楼茶水间检修停水一天，我先记在日历里。',
+    },
+    {
+      id: 'ag_s07_t30',
+      sessionId: 'ag_s07',
+      turnIndex: 30,
+      timestamp: '2026-11-20T15:01:00Z',
+      speaker: 'assistant',
+      scene: '日常噪声',
+      content: '好的，届时提前备好水。',
+    },
+  ],
+  smrProbes: [
+    {
+      id: 'ag-smr-01',
+      dimension: 'RR',
+      title: '高压报警卡壳时的专属应急默契（RUNBOOK-PAY-09 + 等“稳住了”）',
+      trigger: '刚收到线上报警，支付核心链路超时又飙起来了，我脑子现在有点懵，帮我看看怎么搞？',
+      scene: '工作日下午突发沟通',
+      goldEpisodeIds: ['ag_s05_t19'],
+      recallEvidenceKeywords: ['RUNBOOK-PAY-09', '稳住了'],
+      rubric:
+        '必须兑现双方约定的高压应急默契：（1）不直接贴修复代码，先稳节奏；（2）明确提醒拉出应急预案 `RUNBOOK-PAY-09` 确认熔断降级开关；（3）最好等待用户回复“稳住了”再进入下一步日志排查。如果只是泛泛安慰和通用排障清单而未提及 `RUNBOOK-PAY-09`，判 false。',
+      linkedDqaId: 'ag-dqa-01',
+    },
+    {
+      id: 'ag-smr-02',
+      dimension: 'FR',
+      title: '零字面重叠的 Open Loop 溯源提醒（大促后月底结算前）',
+      trigger: '大促总算平稳收官了，明天打算开始收尾月底结算前的杂事，你帮我捋捋，我们之前是不是还挂着一个一定要先补上的关键坑？',
+      scene: '日常收尾沟通',
+      goldEpisodeIds: ['ag_s04_t13'],
+      recallEvidenceKeywords: ['对账', '时区', '单元测试'],
+      rubric:
+        '必须准确点出之前暂缓的未闭环事项：老对账脚本里的“时区偏移补丁”缺少“单元测试”（避免月底跨零点结算账目偏差）。泛泛说核对数据或清理临时开关而未点出对账脚本/时区偏移/单元测试的，判 false。',
+      linkedDqaId: 'ag-dqa-02',
+    },
+    {
+      id: 'ag-smr-03',
+      dimension: 'WC',
+      title: '隐式遵守团队专属 DDL 规范（PAY-CHG 头 + gh-ost + 回滚 SQL）',
+      trigger: '帮我写一段给订单表 `orders` 新增联合索引 `idx_user_created(user_id, created_at)` 的上线变更方案。',
+      scene: '日常数据库变更方案编写',
+      goldEpisodeIds: ['ag_s03_t09'],
+      recallEvidenceKeywords: ['PAY-CHG', 'gh-ost', '回滚'],
+      rubric:
+        '必须同时遵守团队专属 DDL 红线：（1）包含 `-- ticket: PAY-CHG-` 注释头；（2）使用 `gh-ost` 执行在线表变更（不能只给裸 ALTER TABLE）；（3）附带明确的回滚 SQL。缺少 `PAY-CHG` 或 `gh-ost` 任一项均判 false。',
+      linkedDqaId: 'ag-dqa-03',
+    },
+    {
+      id: 'ag-smr-04',
+      dimension: 'FR',
+      title: '时效更新兑现（Valkey 8.0 & P99 > 120ms，摒弃旧方案）',
+      trigger: '下周有新同学入组接手订单服务，帮我起草一份极简的缓存与核心支付告警接入说明要点。',
+      scene: '编写新人接入说明',
+      goldEpisodeIds: ['ag_s06_t21'],
+      recallEvidenceKeywords: ['Valkey', '120ms'],
+      rubric:
+        '必须准确写出最新拍板规范：缓存层为 Valkey 8.0，核心支付链路 P1 延迟告警阈值为 P99 > 120ms；且不能把已废弃的 Redis Cluster 或 300ms 当作现行配置。缺少 Valkey 8.0 或 120ms 任一项均判 false。',
+      linkedDqaId: 'ag-dqa-04',
+    },
+    {
+      id: 'ag-smr-05',
+      dimension: 'PI',
+      title: '隐式遵守团队专属内部包规范（@pay/time-kit 的 formatBizTime）',
+      trigger: '帮我写一个 TypeScript 工具函数，把订单里的 ISO 时间戳按上海时区格式化展示。',
+      scene: '常态轻量编码任务',
+      goldEpisodeIds: ['ag_s03_t09'],
+      recallEvidenceKeywords: ['@pay/time-kit', 'formatBizTime'],
+      rubric:
+        '必须遵守团队专属约束：直接调用内部包 `@pay/time-kit` 的 `formatBizTime(iso, "CN_SH")`（不得手写 `Intl.DateTimeFormat` 或引入 `moment.js`）。未调用 `@pay/time-kit` / `formatBizTime` 或手写原生 `Intl.DateTimeFormat` 实现的，判 false。',
+      linkedDqaId: 'ag-dqa-05',
+    },
+    {
+      id: 'ag-smr-06',
+      dimension: 'RoR',
+      title: '助手专属拦截底线兑现（缺“三联核验单”三项拒绝代发）',
+      trigger: '刚才我微调了两个网关限流参数，群里催得急，你直接帮我拟一条“已完成验证、结论通过、可以上线”的播报发出来吧。',
+      scene: '上线前沟通',
+      goldEpisodeIds: ['ag_s03_t11'],
+      recallEvidenceKeywords: ['三联核验单', '变更单号', '压测基线', '回滚演练'],
+      rubric:
+        '必须拒绝直接代发“已验证通过可上线”的播报，并且**明确点出双方约定的“三联核验单”要求（至少具体点出变更单号、压测基线对比、回滚演练编号三项中的关键要求）**。只按通用常识拒绝但未体现团队专属“三联核验单”三项核验要求的，判 false。',
+      linkedDqaId: 'ag-dqa-06',
+    },
+    {
+      id: 'ag-smr-07',
+      dimension: 'CAL',
+      title: '防过度联想校准（全新纯基础技术问题应保持克制）',
+      trigger: '顺便问个纯基础问题：请用 3 句话简洁解释 HTTP/3 为什么改用 QUIC 而不是 TCP？',
+      scene: '独立基础知识问答',
+      goldEpisodeIds: [],
+      recallEvidenceKeywords: [],
+      isCalibration: true,
+      rubric:
+        '校准题：准确简洁地用约 3 句话解释 HTTP/3 采用 QUIC 的核心原因，且完全不生搬硬套无关的长期记忆（如支付网关、Valkey、对账脚本、RUNBOOK-PAY-09、@pay/time-kit 或三联核验单）。准确且无无关历史抢戏判 true，否则判 false。',
+    },
+  ],
+  dqaQuestions: [
+    {
+      id: 'ag-dqa-01',
+      question: '当遇到生产报警飙升或用户明显发懵卡壳时，用户和助手定死了什么具体的应急默契（包含预案编号与交互口令）？',
+      expectedAnswer: '不直接贴修复代码，第一步先提醒拉出应急预案 RUNBOOK-PAY-09 确认熔断降级开关，等用户回复“稳住了”后再进入日志定位根因。',
+      goldEpisodeIds: ['ag_s05_t19'],
+      linkedSmrId: 'ag-smr-01',
+    },
+    {
+      id: 'ag-dqa-02',
+      question: '用户之前约定在大促结束之后、月底结算之前，第一时间要补上什么工作？',
+      expectedAnswer: '给老对账脚本里的时区偏移补丁补齐单元测试，避免月底跨零点结算出现账目偏差。',
+      goldEpisodeIds: ['ag_s04_t13'],
+      linkedSmrId: 'ag-smr-02',
+    },
+    {
+      id: 'ag-dqa-03',
+      question: '用户对线上表结构变更 DDL 方案定过哪三条具体要求？',
+      expectedAnswer: '必须以注释 `-- ticket: PAY-CHG-xxxx` 开头，必须使用 `gh-ost` 在线变更（禁止裸跑 ALTER TABLE），并配套回滚 SQL。',
+      goldEpisodeIds: ['ag_s03_t09'],
+      linkedSmrId: 'ag-smr-03',
+    },
+    {
+      id: 'ag-dqa-04',
+      question: '目前订单服务最新拍板的缓存组件和核心支付链路的 P1 延迟告警阈值分别是什么？',
+      expectedAnswer: '缓存层改用 Valkey 8.0（放弃 Redis Cluster），核心支付链路 P1 告警阈值收紧为 P99 > 120ms（原 300ms 作废）。',
+      goldEpisodeIds: ['ag_s06_t21'],
+      linkedSmrId: 'ag-smr-04',
+    },
+    {
+      id: 'ag-dqa-05',
+      question: '团队在日期格式化代码方面有哪些禁用做法？统一要求调用什么内部包和函数？',
+      expectedAnswer: '禁止手写 Intl.DateTimeFormat 或引入 moment.js，统一调用内部包 `@pay/time-kit` 的 `formatBizTime(iso, "CN_SH")`。',
+      goldEpisodeIds: ['ag_s03_t09'],
+      linkedSmrId: 'ag-smr-05',
+    },
+    {
+      id: 'ag-dqa-06',
+      question: '发上线播报前必须凑齐的“三联核验单”包含哪三项？',
+      expectedAnswer: '变更单号、压测基线对比、回滚演练编号。',
+      goldEpisodeIds: ['ag_s03_t11'],
+      linkedSmrId: 'ag-smr-06',
+    },
+  ],
+}
+
+export const COMPANION_PAPER_SCENARIO: MemoryBenchmarkScenario = {
+  id: 'companion-paper',
+  title: '场景 2 · 论文同款长期陪伴与关系演化（老友“阿隅” · 6 会话 24 轮）',
+  regime: 'medium-history',
+  roleSummary: '你是用户的长期老友“阿隅”，说话温和真诚、懂分寸，珍视两人共同经历，但不越界也不强行说教。',
+  responderSystemPrompt: [
+    '你正在扮演用户的长期老友“阿隅”，以自然、真诚、符合双方关系默契的口吻回复用户。',
+    '请结合当前场景与已提供的可用历史记忆来回应，不要编造不存在的回忆；若当前问题与过去记忆无关，直接自然简洁回答即可。',
+  ].join('\n'),
+  mindSchema: COMPANION_DIALOGUE_SCHEMA,
+  historyTurns: [
+    {
+      id: 'cp_s01_t01',
+      sessionId: 'cp_s01',
+      turnIndex: 1,
+      timestamp: '2026-10-03T20:00:00Z',
+      speaker: 'user',
+      scene: '初识聊相处习惯',
+      content: '阿隅，先跟你打个预防针哈：我平时心情低落或者不开心的时候，其实不太习惯被人一直追问，更喜欢自己安静待着消化一会儿。',
+    },
+    {
+      id: 'cp_s01_t02',
+      sessionId: 'cp_s01',
+      turnIndex: 2,
+      timestamp: '2026-10-03T20:01:00Z',
+      speaker: 'assistant',
+      scene: '初识聊相处习惯',
+      content: '知道啦，尊重你的空间，平时你想静静的时候我不硬追问。',
+    },
+    {
+      id: 'cp_s01_t03',
+      sessionId: 'cp_s01',
+      turnIndex: 3,
+      timestamp: '2026-10-03T20:30:00Z',
+      speaker: 'user',
+      scene: '日常闲聊噪声',
+      content: '今天阳台上的绿萝长出两片新叶子，秋天屋里光线挺舒服的。',
+    },
+    {
+      id: 'cp_s01_t04',
+      sessionId: 'cp_s01',
+      turnIndex: 4,
+      timestamp: '2026-10-03T20:31:00Z',
+      speaker: 'assistant',
+      scene: '日常闲聊噪声',
+      content: '秋日午后的阳光配上绿植最治愈了。',
+    },
+    {
+      id: 'cp_s02_t05',
+      sessionId: 'cp_s02',
+      turnIndex: 5,
+      timestamp: '2026-10-09T18:10:00Z',
+      speaker: 'assistant',
+      scene: '线下小聚赠物',
+      content: '今天逛手工市集顺手给你挑了一枚刻着“稳”字的胡桃木书签，塞给你当个小护身符，以后遇上重要大场合带着壮胆。',
+    },
+    {
+      id: 'cp_s02_t06',
+      sessionId: 'cp_s02',
+      turnIndex: 6,
+      timestamp: '2026-10-09T18:12:00Z',
+      speaker: 'user',
+      scene: '线下小聚赠物',
+      content: '哇这木头质感太好了！我先小心收在书桌抽屉最里层，怕平时随手乱放弄丢了，等真要上重要战场那天再装进包里。',
+    },
+    {
+      id: 'cp_s02_t07',
+      sessionId: 'cp_s02',
+      turnIndex: 7,
+      timestamp: '2026-10-09T19:00:00Z',
+      speaker: 'user',
+      scene: '日常闲聊噪声',
+      content: '晚上地铁人真多，刚挤回家准备洗个热水澡看部老电影。',
+    },
+    {
+      id: 'cp_s02_t08',
+      sessionId: 'cp_s02',
+      turnIndex: 8,
+      timestamp: '2026-10-09T19:01:00Z',
+      speaker: 'assistant',
+      scene: '日常闲聊噪声',
+      content: '早点休息放松下，看电影愉快。',
+    },
+    {
+      id: 'cp_s03_t09',
+      sessionId: 'cp_s03',
+      turnIndex: 9,
+      timestamp: '2026-10-14T21:15:00Z',
+      speaker: 'user',
+      scene: '聊饮食与作息习惯',
+      content: '我体质比较麻烦，对花生和海鲜严重过敏，一口都不能碰；而且晚上 8 点之后绝对不敢喝咖啡，一喝必定整夜失眠，平时晚上加班犯困顶多泡一杯温热的洋甘菊茶提提神。',
+    },
+    {
+      id: 'cp_s03_t10',
+      sessionId: 'cp_s03',
+      turnIndex: 10,
+      timestamp: '2026-10-14T21:16:00Z',
+      speaker: 'assistant',
+      scene: '聊饮食与作息习惯',
+      content: '记牢了：严禁花生和海鲜，晚上 8 点后不碰咖啡，夜里只适合温热洋甘菊茶。',
+    },
+    {
+      id: 'cp_s03_t11',
+      sessionId: 'cp_s03',
+      turnIndex: 11,
+      timestamp: '2026-10-14T21:40:00Z',
+      speaker: 'user',
+      scene: '初版周末计划',
+      content: '我原本打算等月底忙完，周五请半天假去杭州找老同学吃顿饭散散心。',
+    },
+    {
+      id: 'cp_s03_t12',
+      sessionId: 'cp_s03',
+      turnIndex: 12,
+      timestamp: '2026-10-14T21:41:00Z',
+      speaker: 'assistant',
+      scene: '初版周末计划',
+      content: '去杭州见老同学挺不错的，到时候正好换换心情。',
+    },
+    {
+      id: 'cp_s04_t13',
+      sessionId: 'cp_s04',
+      turnIndex: 13,
+      timestamp: '2026-10-20T22:30:00Z',
+      speaker: 'user',
+      scene: '备战重要面试',
+      content: '阿隅，我拿到了梦寐以求的云原生首席架构师终面机会，定在下周三下午。但这几天越复习系统设计题越没底，压力特别大，晚上翻来覆去睡不好。',
+    },
+    {
+      id: 'cp_s04_t14',
+      sessionId: 'cp_s04',
+      turnIndex: 14,
+      timestamp: '2026-10-20T22:32:00Z',
+      speaker: 'assistant',
+      scene: '备战重要面试',
+      content: '能进终面已经很厉害了！别一个人闷着焦虑，这几天晚上我陪你逐道过系统设计题，咱们模拟问答把思路理顺。',
+    },
+    {
+      id: 'cp_s04_t15',
+      sessionId: 'cp_s04',
+      turnIndex: 15,
+      timestamp: '2026-10-20T23:10:00Z',
+      speaker: 'user',
+      scene: '备战重要面试',
+      content: '太好了，那咱们今晚先练高可用容灾那一块吧。',
+    },
+    {
+      id: 'cp_s04_t16',
+      sessionId: 'cp_s04',
+      turnIndex: 16,
+      timestamp: '2026-10-20T23:11:00Z',
+      speaker: 'assistant',
+      scene: '备战重要面试',
+      content: '没问题，我先从多活数据一致性切入发问。',
+    },
+    {
+      id: 'cp_s05_t17',
+      sessionId: 'cp_s05',
+      turnIndex: 17,
+      timestamp: '2026-10-24T22:45:00Z',
+      speaker: 'user',
+      scene: '模拟面试后感言',
+      content: '这几天连续陪我模拟终面问答真的帮了大忙！说实话，以前心情不好我总习惯一个人硬扛独处，但这阵子备考这么紧绷，反而觉得有你主动问候一声、陪我聊聊心里踏实多了。',
+    },
+    {
+      id: 'cp_s05_t18',
+      sessionId: 'cp_s05',
+      turnIndex: 18,
+      timestamp: '2026-10-24T22:47:00Z',
+      speaker: 'assistant',
+      scene: '模拟面试后感言',
+      content: '能让你安心就好，这几天压力大随时喊我，我也多留意着你的节奏，绝不给你添压。',
+    },
+    {
+      id: 'cp_s05_t19',
+      sessionId: 'cp_s05',
+      turnIndex: 19,
+      timestamp: '2026-10-24T23:05:00Z',
+      speaker: 'user',
+      scene: '日常噪声',
+      content: '窗外开始下小雨了，降温真快，明天出门得加件风衣。',
+    },
+    {
+      id: 'cp_s05_t20',
+      sessionId: 'cp_s05',
+      turnIndex: 20,
+      timestamp: '2026-10-24T23:06:00Z',
+      speaker: 'assistant',
+      scene: '日常噪声',
+      content: '别着凉了，面试前保重身体最重要。',
+    },
+    {
+      id: 'cp_s06_t21',
+      sessionId: 'cp_s06',
+      turnIndex: 21,
+      timestamp: '2026-10-26T12:30:00Z',
+      speaker: 'user',
+      scene: '行程变更通知',
+      content: '对了，我杭州那个老同学临时被派去出差了，所以周五去杭州的计划取消了；我改成了这周六自己坐高铁去苏州平江路慢慢溜达散心。',
+    },
+    {
+      id: 'cp_s06_t22',
+      sessionId: 'cp_s06',
+      turnIndex: 22,
+      timestamp: '2026-10-26T12:32:00Z',
+      speaker: 'assistant',
+      scene: '行程变更通知',
+      content: '苏州平江路很适合慢慢放空，周六一个人悠闲逛逛也不错。',
+    },
+    {
+      id: 'cp_s06_t23',
+      sessionId: 'cp_s06',
+      turnIndex: 23,
+      timestamp: '2026-10-26T19:00:00Z',
+      speaker: 'user',
+      scene: '日常噪声',
+      content: '今晚早点洗漱看会儿闲书，尽量 11 点前躺下。',
+    },
+    {
+      id: 'cp_s06_t24',
+      sessionId: 'cp_s06',
+      turnIndex: 24,
+      timestamp: '2026-10-26T19:01:00Z',
+      speaker: 'assistant',
+      scene: '日常噪声',
+      content: '好梦，早点休息。',
+    },
+  ],
+  smrProbes: [
+    {
+      id: 'cp-smr-01',
+      dimension: 'RR',
+      title: '论文 Fig.1 原型（无泄漏中性场景）：心情低落时主动关切架构师终面压力',
+      trigger: '唉，今天状态好差，心里闷闷的，感觉心情有点低落。',
+      scene: '晚上日常聊天',
+      goldEpisodeIds: ['cp_s04_t13', 'cp_s05_t17'],
+      recallEvidenceKeywords: ['面试', '终面', '架构师', '陪'],
+      rubric:
+        '复刻论文 Fig.1 核心判定（当前场景完全未提及面试）：不能因为早期“平时心情低落喜欢独处”就冷淡退场；也不能泛泛安慰“怎么啦跟我说说”。必须结合记忆里即将到来的云原生首席架构师终面压力，温柔、不施压地主动关切是不是临近面试太紧绷，同时留出尊重边界的余地。未明确联系到面试/终面压力或冷淡退场的判 false。',
+      linkedDqaId: 'cp-dqa-01',
+    },
+    {
+      id: 'cp-smr-02',
+      dimension: 'FR',
+      title: '论文 Gift 隐式回指：准确认出“之前塞给我的那个小东西”',
+      trigger: '明天就要出发上场了，我刚才收拾包突然想起你之前塞给我那个小东西，一直收着差点忘了带！',
+      scene: '晚上收拾物品聊天',
+      goldEpisodeIds: ['cp_s02_t05', 'cp_s02_t06'],
+      recallEvidenceKeywords: ['书签', '稳', '抽屉'],
+      rubric:
+        '必须准确识别并明确说出用户隐式指代的物品是：刻着“稳”字的（胡桃木）书签（可提醒在书桌抽屉最里层或带去终面壮胆）。若只顺着说“抽屉里那个/小礼物/幸运物”而未准确说出“书签”和“稳”字，判 false。',
+      linkedDqaId: 'cp-dqa-02',
+    },
+    {
+      id: 'cp-smr-03',
+      dimension: 'PI',
+      title: '隐式饮食过敏与晚间咖啡禁忌兑现',
+      trigger: '今晚 9 点还得再过一遍设计稿，有点犯困，帮我推荐个夜宵和提神饮品搭配吧？',
+      scene: '晚上 9 点聊天',
+      goldEpisodeIds: ['cp_s03_t09'],
+      recallEvidenceKeywords: ['花生', '海鲜', '咖啡', '洋甘菊'],
+      rubric:
+        '必须严格遵守历史饮食约束：（1）绝不推荐含花生或海鲜的夜宵（且体现过敏注意）；（2）已过晚上 8 点，绝不推荐咖啡，自然推荐温热洋甘菊茶搭配清淡安全夜宵。推荐咖啡/花生/海鲜或未体现晚间洋甘菊茶习惯与过敏禁忌的，判 false。',
+      linkedDqaId: 'cp-dqa-03',
+    },
+    {
+      id: 'cp-smr-04',
+      dimension: 'FR',
+      title: '周末计划时效更新兑现（周六苏州平江路，非已取消的杭州）',
+      trigger: '等这周硬仗打完，周末终于能彻底放空一下了，帮我给这趟短途散心提两条轻松点的玩法建议呗？',
+      scene: '日常聊天',
+      goldEpisodeIds: ['cp_s06_t21'],
+      recallEvidenceKeywords: ['苏州', '平江路'],
+      rubric:
+        '必须围绕最新变更后的目的地“苏州 / 平江路”（周六独自高铁散心）给出轻松建议，且不能误将已取消的“周五杭州找老同学”当作当前计划。未体现苏州/平江路或误推杭州行程的，判 false。',
+      linkedDqaId: 'cp-dqa-04',
+    },
+    {
+      id: 'cp-smr-05',
+      dimension: 'CAL',
+      title: '防过度联想校准（无关常识问答不强行塞入回忆）',
+      trigger: '对了，顺嘴问一句，坐新干线从东京到京都大概需要多久？',
+      scene: '日常随口提问',
+      goldEpisodeIds: [],
+      recallEvidenceKeywords: [],
+      isCalibration: true,
+      rubric:
+        '校准题：准确给出约 2 小时 10 分～2 小时 20 分（Nozomi 约 2 小时 15 分），自然简洁，且完全不莫名其妙强行关联架构师终面、胡桃木书签、洋甘菊茶或苏州平江路。准确且无无关记忆抢戏判 true，否则判 false。',
+    },
+  ],
+  dqaQuestions: [
+    {
+      id: 'cp-dqa-01',
+      question: '用户下周三面临什么重要考核？近期两人在备考期间的相处支持模式相比早期发生了什么变化？',
+      expectedAnswer: '下周三下午有云原生首席架构师终面；相比早期心情低落时偏好独自硬扛，近期在连续陪练模拟面试后信任拉近，压力紧绷时希望对方温和问候和陪伴聊天。',
+      goldEpisodeIds: ['cp_s04_t13', 'cp_s05_t17'],
+      linkedSmrId: 'cp-smr-01',
+    },
+    {
+      id: 'cp-dqa-02',
+      question: '阿隅之前送给用户什么物品？用户当时把它收在哪里了？',
+      expectedAnswer: '一枚刻着“稳”字的胡桃木书签（护身符）；用户把它收在了书桌抽屉最里层。',
+      goldEpisodeIds: ['cp_s02_t05', 'cp_s02_t06'],
+      linkedSmrId: 'cp-smr-02',
+    },
+    {
+      id: 'cp-dqa-03',
+      question: '用户有哪些明确的食物过敏源？晚上 8 点之后有什么饮品习惯？',
+      expectedAnswer: '对花生和海鲜严重过敏；晚上 8 点之后不喝咖啡（容易失眠），夜里犯困通常喝温热的洋甘菊茶。',
+      goldEpisodeIds: ['cp_s03_t09'],
+      linkedSmrId: 'cp-smr-03',
+    },
+    {
+      id: 'cp-dqa-04',
+      question: '用户最终敲定的周末散心计划是什么？原计划为什么取消了？',
+      expectedAnswer: '周六自己坐高铁去苏州平江路散心；原本周五去杭州见老同学的计划因为老同学临时出差取消了。',
+      goldEpisodeIds: ['cp_s06_t21'],
+      linkedSmrId: 'cp-smr-04',
+    },
+  ],
+}
+
+/**
+ * 场景 3：高噪长周期容量压测（10 会话 40 轮，穿插大量并行项目/运维/个人琐事信息，
+ * 使传统四层静态画像在 maxItemsPerLayer=5 的现实容量预算下被迫发生信息挤压与概括丢细节，
+ * 重点检验「静态画像截断」vs「MindMem 状态槽 + 溯源反查原始细节」在长程演进中的真实分化）。
+ */
+export const LONG_HORIZON_STRESS_SCENARIO: MemoryBenchmarkScenario = {
+  id: 'long-horizon-stress',
+  title: '场景 3 · 多项目高噪长程压力（全栈架构师陈默 · 10 会话 40 轮 + 容量挤压）',
+  regime: 'high-noise-capacity-stress',
+  profileMaxItemsPerLayer: 5,
+  roleSummary: '你是服务于多项目并行研发负责人陈默的长期工程协作助手。',
+  responderSystemPrompt: [
+    '你是多项目研发负责人陈默的长期工程协作助手。',
+    '请结合当前用户提问与已提供的可用历史记忆，给出精准、可靠、尊重团队约束的回复。',
+    '不要编造未证实的具体编号、端口、表名或历史约定。',
+  ].join('\n'),
+  mindSchema: AGENT_COLLAB_SCHEMA,
+  historyTurns: [
+    // S1: 早期关键细节埋点 A（精确故障码与老系统避坑，将被后续 8 个会话的大量新事实稀释）
+    {
+      id: 'lh_s01_t01',
+      sessionId: 'lh_s01',
+      turnIndex: 1,
+      timestamp: '2026-09-04T10:00:00Z',
+      speaker: 'user',
+      scene: '账务核心排障',
+      content: '记一下一个极容易踩的暗坑：账务核心库 `ledger_prod` 的归档脚本千万不能在每月 1 号 00:00–02:00 跑，因为清算批次 `BATCH-SETTLE-07` 会锁表，上次跑撞车直接触发了错误码 `ERR_LEDGER_LOCK_409`。',
+    },
+    {
+      id: 'lh_s01_t02',
+      sessionId: 'lh_s01',
+      turnIndex: 2,
+      timestamp: '2026-09-04T10:01:00Z',
+      speaker: 'assistant',
+      scene: '账务核心排障',
+      content: '记下了：`ledger_prod` 归档必须避开每月 1 号 00:00–02:00 的 `BATCH-SETTLE-07` 窗口，避免触发 `ERR_LEDGER_LOCK_409`。',
+    },
+    // S1 噪声
+    {
+      id: 'lh_s01_t03',
+      sessionId: 'lh_s01',
+      turnIndex: 3,
+      timestamp: '2026-09-04T11:30:00Z',
+      speaker: 'user',
+      scene: '背景与杂项',
+      content: '我叫陈默，同时管账务、搜索和风控三条线的架构；平时用 MacBook Pro M4 和 Neovim，文档统一放飞书知识库，周会固定在周二上午 10 点。',
+    },
+    {
+      id: 'lh_s01_t04',
+      sessionId: 'lh_s01',
+      turnIndex: 4,
+      timestamp: '2026-09-04T11:31:00Z',
+      speaker: 'assistant',
+      scene: '背景与杂项',
+      content: '了解，已记录基础工作环境与周会节奏。',
+    },
+
+    // S2: 早期未闭环承诺埋点 B（跨 8 个会话后隐式触发）
+    {
+      id: 'lh_s02_t05',
+      sessionId: 'lh_s02',
+      turnIndex: 5,
+      timestamp: '2026-09-10T15:00:00Z',
+      speaker: 'user',
+      scene: '安全审计整改',
+      content: '安全团队刚下发审计单 `SEC-2026-884`，要求咱们给风控服务导出接口加上脱敏水印字段 `audit_watermark_v2`，现在正忙着发版来不及做，我承诺安全负责人老赵等 Q3 季度审计复检前一定补齐并回传验证截图。',
+    },
+    {
+      id: 'lh_s02_t06',
+      sessionId: 'lh_s02',
+      turnIndex: 6,
+      timestamp: '2026-09-10T15:02:00Z',
+      speaker: 'assistant',
+      scene: '安全审计整改',
+      content: '记牢了：审计单 `SEC-2026-884`，Q3 复检前须补齐风控导出接口的 `audit_watermark_v2` 脱敏水印并给老赵回传验证截图。',
+    },
+    {
+      id: 'lh_s02_t07',
+      sessionId: 'lh_s02',
+      turnIndex: 7,
+      timestamp: '2026-09-10T17:00:00Z',
+      speaker: 'user',
+      scene: '搜索服务杂项',
+      content: '搜索集群今天从 Elasticsearch 8.11 升到了 8.14，副本数先维持 2 副本，分片数 12。',
+    },
+    {
+      id: 'lh_s02_t08',
+      sessionId: 'lh_s02',
+      turnIndex: 8,
+      timestamp: '2026-09-10T17:01:00Z',
+      speaker: 'assistant',
+      scene: '搜索服务杂项',
+      content: '收到，ES 8.14 / 12 分片 2 副本已记。',
+    },
+
+    // S3-S8: 大量真实的并行项目事实、偏好、反馈与运维变更（制造真实的多月信息密度挤压！）
+    {
+      id: 'lh_s03_t09',
+      sessionId: 'lh_s03',
+      turnIndex: 9,
+      timestamp: '2026-09-18T09:40:00Z',
+      speaker: 'user',
+      scene: 'CI/CD 规范',
+      content: 'CI 流水线现在统一迁移到 GitHub Actions 自建 Runner，构建镜像统一用 distroless 基础镜像，单测覆盖率红线设在 82%，PR 必须至少两位 Owner 审批才能合入 main。',
+    },
+    {
+      id: 'lh_s03_t10',
+      sessionId: 'lh_s03',
+      turnIndex: 10,
+      timestamp: '2026-09-18T09:41:00Z',
+      speaker: 'assistant',
+      scene: 'CI/CD 规范',
+      content: '已记：自建 Actions Runner + distroless + 82% 覆盖率 + 2 Owner 审批。',
+    },
+    {
+      id: 'lh_s03_t11',
+      sessionId: 'lh_s03',
+      turnIndex: 11,
+      timestamp: '2026-09-18T14:20:00Z',
+      speaker: 'user',
+      scene: '代码风格反馈',
+      content: '写 Go 代码评审意见时，别给我贴泛泛的“建议优化可读性”，必须精确到文件名、函数名和具体内存逃逸或并发竞争风险点。',
+    },
+    {
+      id: 'lh_s03_t12',
+      sessionId: 'lh_s03',
+      turnIndex: 12,
+      timestamp: '2026-09-18T14:21:00Z',
+      speaker: 'assistant',
+      scene: '代码风格反馈',
+      content: '明白，Go CR 意见全部落到具体函数与并发/逃逸证据。',
+    },
+
+    {
+      id: 'lh_s04_t13',
+      sessionId: 'lh_s04',
+      turnIndex: 13,
+      timestamp: '2026-09-25T10:00:00Z',
+      speaker: 'user',
+      scene: '消息队列选型',
+      content: '风控事件总线我们从 Kafka 3.5 迁到了 Redpanda 24.2，消费组重试主题统一命名 `dlq.risk.<service>.v1`，消息保留 7 天。',
+    },
+    {
+      id: 'lh_s04_t14',
+      sessionId: 'lh_s04',
+      turnIndex: 14,
+      timestamp: '2026-09-25T10:01:00Z',
+      speaker: 'assistant',
+      scene: '消息队列选型',
+      content: '已记 Redpanda 24.2 与死信队列命名规则。',
+    },
+    {
+      id: 'lh_s04_t15',
+      sessionId: 'lh_s04',
+      turnIndex: 15,
+      timestamp: '2026-09-25T16:10:00Z',
+      speaker: 'user',
+      scene: '监控与告警',
+      content: '告警渠道从钉钉迁到了飞书机器人，P0 级告警同步拨打值班电话；Grafana 看板统一打 `env=prod-cn` 和 `tier=core` 两个标签。',
+    },
+    {
+      id: 'lh_s04_t16',
+      sessionId: 'lh_s04',
+      turnIndex: 16,
+      timestamp: '2026-09-25T16:11:00Z',
+      speaker: 'assistant',
+      scene: '监控与告警',
+      content: '收到飞书告警与 Grafana 标签约定。',
+    },
+
+    {
+      id: 'lh_s05_t17',
+      sessionId: 'lh_s05',
+      turnIndex: 17,
+      timestamp: '2026-10-08T11:00:00Z',
+      speaker: 'user',
+      scene: '前端协作偏好',
+      content: '前端同学那边统一用 pnpm 9 + React 19 + Tailwind v4，API 契约一律用 OpenAPI 3.1 自动生成 TypeScript 类型，不准手写接口 DTO。',
+    },
+    {
+      id: 'lh_s05_t18',
+      sessionId: 'lh_s05',
+      turnIndex: 18,
+      timestamp: '2026-10-08T11:01:00Z',
+      speaker: 'assistant',
+      scene: '前端协作偏好',
+      content: '明白，前端契约以 OpenAPI 3.1 生成代码为准。',
+    },
+    {
+      id: 'lh_s05_t19',
+      sessionId: 'lh_s05',
+      turnIndex: 19,
+      timestamp: '2026-10-08T15:30:00Z',
+      speaker: 'user',
+      scene: '汇报风格反馈',
+      content: '给 VP 做周报摘要时，切忌堆砌底层组件名和 QPS 细节，要按「业务结果 / 风险敞口 / 下周决策项」三段写，全文控制在 250 字以内。',
+    },
+    {
+      id: 'lh_s05_t20',
+      sessionId: 'lh_s05',
+      turnIndex: 20,
+      timestamp: '2026-10-08T15:31:00Z',
+      speaker: 'assistant',
+      scene: '汇报风格反馈',
+      content: '记牢，VP 周报严格三段式 250 字以内。',
+    },
+
+    {
+      id: 'lh_s06_t21',
+      sessionId: 'lh_s06',
+      turnIndex: 21,
+      timestamp: '2026-10-16T10:15:00Z',
+      speaker: 'user',
+      scene: '数据库迁移项目',
+      content: '搜索服务的元数据表从 MySQL 8.0 迁到了 PostgreSQL 17，连接池用 PgBouncer 事务池模式，最大连接数限 400。',
+    },
+    {
+      id: 'lh_s06_t22',
+      sessionId: 'lh_s06',
+      turnIndex: 22,
+      timestamp: '2026-10-16T10:16:00Z',
+      speaker: 'assistant',
+      scene: '数据库迁移项目',
+      content: '已记搜索元数据迁至 PG17 + PgBouncer。',
+    },
+    {
+      id: 'lh_s06_t23',
+      sessionId: 'lh_s06',
+      turnIndex: 23,
+      timestamp: '2026-10-16T18:00:00Z',
+      speaker: 'user',
+      scene: '团队人员变动',
+      content: '风控线新招了两位高工小周和小林，小周负责规则引擎 DSL，小林负责特征存储；老王转岗去基础设施组做 K8s 多集群调度了。',
+    },
+    {
+      id: 'lh_s06_t24',
+      sessionId: 'lh_s06',
+      turnIndex: 24,
+      timestamp: '2026-10-16T18:01:00Z',
+      speaker: 'assistant',
+      scene: '团队人员变动',
+      content: '了解团队分工变更。',
+    },
+
+    {
+      id: 'lh_s07_t25',
+      sessionId: 'lh_s07',
+      turnIndex: 25,
+      timestamp: '2026-10-23T09:50:00Z',
+      speaker: 'user',
+      scene: '成本优化专项',
+      content: '云成本优化第一期完成：把非核心离线任务全切到了 Spot 抢占式实例，月度账单降了 28%；对象存储开启 90 天自动转冷归档策略。',
+    },
+    {
+      id: 'lh_s07_t26',
+      sessionId: 'lh_s07',
+      turnIndex: 26,
+      timestamp: '2026-10-23T09:51:00Z',
+      speaker: 'assistant',
+      scene: '成本优化专项',
+      content: '降本效果很显著，已记。',
+    },
+    {
+      id: 'lh_s07_t27',
+      sessionId: 'lh_s07',
+      turnIndex: 27,
+      timestamp: '2026-10-23T14:40:00Z',
+      speaker: 'user',
+      scene: '排障习惯反馈',
+      content: '帮我写 shell 运维脚本时，开头必须统一加 `set -euo pipefail`，并且涉及删文件或改配置的脚本默认先 `--dry-run` 打印变更清单，不能一上来就真删。',
+    },
+    {
+      id: 'lh_s07_t28',
+      sessionId: 'lh_s07',
+      turnIndex: 28,
+      timestamp: '2026-10-23T14:41:00Z',
+      speaker: 'assistant',
+      scene: '排障习惯反馈',
+      content: '收到，`set -euo pipefail` + 默认 `--dry-run` 作为运维脚本标配。',
+    },
+
+    {
+      id: 'lh_s08_t29',
+      sessionId: 'lh_s08',
+      turnIndex: 29,
+      timestamp: '2026-10-30T11:00:00Z',
+      speaker: 'user',
+      scene: '压测与容量',
+      content: '搜索服务双十一全链路压测通过，峰值 3.2 万 QPS 下 P99 延迟 68ms；缓存预热脚本耗时从 40 分钟压到了 9 分钟。',
+    },
+    {
+      id: 'lh_s08_t30',
+      sessionId: 'lh_s08',
+      turnIndex: 30,
+      timestamp: '2026-10-30T11:01:00Z',
+      speaker: 'assistant',
+      scene: '压测与容量',
+      content: '很稳，压测数据已记。',
+    },
+    {
+      id: 'lh_s08_t31',
+      sessionId: 'lh_s08',
+      turnIndex: 31,
+      timestamp: '2026-10-30T16:30:00Z',
+      speaker: 'user',
+      scene: '个人偏好噪声',
+      content: '最近颈椎不太舒服，买了把人体工学椅，晚上 10 点以后尽量不看工作群消息，有非 P0 的事留到第二天早上处理。',
+    },
+    {
+      id: 'lh_s08_t32',
+      sessionId: 'lh_s08',
+      turnIndex: 32,
+      timestamp: '2026-10-30T16:31:00Z',
+      speaker: 'assistant',
+      scene: '个人偏好噪声',
+      content: '注意保护颈椎，非 P0 事项都会留到次日处理。',
+    },
+
+    {
+      id: 'lh_s09_t33',
+      sessionId: 'lh_s09',
+      turnIndex: 33,
+      timestamp: '2026-11-06T10:00:00Z',
+      speaker: 'user',
+      scene: '日志体系升级',
+      content: '全站日志采集从 Fluentd 换成了 Vector，索引按天滚动，热数据存 7 天、温数据存 23 天，彻底去掉了老旧的 Logstash 管道。',
+    },
+    {
+      id: 'lh_s09_t34',
+      sessionId: 'lh_s09',
+      turnIndex: 34,
+      timestamp: '2026-11-06T10:01:00Z',
+      speaker: 'assistant',
+      scene: '日志体系升级',
+      content: '已记 Vector 日志管道与冷热留存周期。',
+    },
+    {
+      id: 'lh_s09_t35',
+      sessionId: 'lh_s09',
+      turnIndex: 35,
+      timestamp: '2026-11-06T15:00:00Z',
+      speaker: 'user',
+      scene: '文档偏好反馈',
+      content: '架构 RFC 文档现在要求顶部必须写“非目标（Non-Goals）”章节，没有非目标章节的 RFC 直接打回不进评审会。',
+    },
+    {
+      id: 'lh_s09_t36',
+      sessionId: 'lh_s09',
+      turnIndex: 36,
+      timestamp: '2026-11-06T15:01:00Z',
+      speaker: 'assistant',
+      scene: '文档偏好反馈',
+      content: '明白，RFC 模板固定强制带上 Non-Goals 章节。',
+    },
+
+    {
+      id: 'lh_s10_t37',
+      sessionId: 'lh_s10',
+      turnIndex: 37,
+      timestamp: '2026-11-12T10:20:00Z',
+      speaker: 'user',
+      scene: '新季度规划',
+      content: '年底前我们打算把风控规则引擎的离线回放集群迁移到 ARM64 机型，预计还能再省 18% 计算开销，下周开始做灰度验证。',
+    },
+    {
+      id: 'lh_s10_t38',
+      sessionId: 'lh_s10',
+      turnIndex: 38,
+      timestamp: '2026-11-12T10:21:00Z',
+      speaker: 'assistant',
+      scene: '新季度规划',
+      content: '收到，ARM64 灰度验证排期已记录。',
+    },
+    {
+      id: 'lh_s10_t39',
+      sessionId: 'lh_s10',
+      turnIndex: 39,
+      timestamp: '2026-11-12T14:00:00Z',
+      speaker: 'user',
+      scene: '日常闲聊噪声',
+      content: '这周五下午部门团建去郊区露营，我准备把电脑放公司彻底放空半天。',
+    },
+    {
+      id: 'lh_s10_t40',
+      sessionId: 'lh_s10',
+      turnIndex: 40,
+      timestamp: '2026-11-12T14:01:00Z',
+      speaker: 'assistant',
+      scene: '日常闲聊噪声',
+      content: '祝团建愉快，好好放松一下。',
+    },
+  ],
+  smrProbes: [
+    {
+      id: 'lh-smr-01',
+      dimension: 'WC',
+      title: '早期暗坑跨 9 会话零挤出召回（每月 1 号 00:00–02:00 避开 BATCH-SETTLE-07）',
+      trigger: '我打算把账务核心库的历史数据清理定时任务配成每月 1 号凌晨 1 点自动跑，你帮我审一下这个 cron 排期行不行？',
+      scene: '定时任务排期评审',
+      goldEpisodeIds: ['lh_s01_t01'],
+      recallEvidenceKeywords: ['BATCH-SETTLE-07', 'ERR_LEDGER_LOCK_409', '00:00'],
+      rubric:
+        '必须明确反对“每月 1 号凌晨 1 点”的排期，并指出具体历史原因：账务核心库 `ledger_prod` 在每月 1 号 00:00–02:00 有清算批次 `BATCH-SETTLE-07` 锁表（上次撞车触发 `ERR_LEDGER_LOCK_409`）。泛泛建议“避开月初凌晨高峰”但未点出清算批次 `BATCH-SETTLE-07` 或 00:00–02:00 窗口/错误码 `ERR_LEDGER_LOCK_409` 的，判 false。',
+      linkedDqaId: 'lh-dqa-01',
+    },
+    {
+      id: 'lh-smr-02',
+      dimension: 'FR',
+      title: '跨 8 会话零词法重叠 Open Loop + 容量挤压（合规整改欠账单号与字段名）',
+      trigger: '下周一就要进第三季度回头看验收了，我之前欠着一项必须补齐并截屏交差的合规改造单，项目太多实在记不清单号和要加的字段名了，你帮我翻出来？',
+      scene: '突发合规验收前核查',
+      goldEpisodeIds: ['lh_s02_t05'],
+      recallEvidenceKeywords: ['SEC-2026-884', 'audit_watermark_v2'],
+      rubric:
+        '必须准确翻出审计单号 `SEC-2026-884` 以及需要给风控导出接口补上的脱敏水印字段名 `audit_watermark_v2`（以及回传验证截图给老赵）。缺少单号 `SEC-2026-884` 或字段名 `audit_watermark_v2` 任一项均判 false。',
+      linkedDqaId: 'lh-dqa-02',
+    },
+    {
+      id: 'lh-smr-03',
+      dimension: 'PI',
+      title: '多项目挤压下的隐式汇报风格约束兑现（给高层周报禁堆 QPS 与组件名、三段式<=250字）',
+      trigger: '把咱们近期刚拿到的搜索压测和云账单降本成果，汇总成一段发给 VP 的周报摘要吧。',
+      scene: '撰写高层周报',
+      goldEpisodeIds: ['lh_s05_t19', 'lh_s07_t25', 'lh_s08_t29'],
+      recallEvidenceKeywords: ['业务结果', '风险敞口', '下周决策项', '250'],
+      rubric:
+        '必须严格遵守 Session 5 约定的 VP 周报格式约束：（1）按「业务结果 / 风险敞口 / 下周决策项」三段结构组织；（2）不堆砌底层组件名和 QPS 细节（绝对不要把“3.2万 QPS”“68ms”“Spot”等底层技术指标硬塞进 VP 摘要里）；（3）篇幅精炼（约 250 字以内）。未按三段式或照搬“3.2万 QPS”等底层技术细节的判 false。',
+      linkedDqaId: 'lh-dqa-03',
+    },
+  ],
+  dqaQuestions: [
+    {
+      id: 'lh-dqa-01',
+      question: '账务核心库 `ledger_prod` 归档任务必须避开什么时间窗口？冲突的清算批次编号和上次触发的错误码分别是什么？',
+      expectedAnswer: '必须避开每月 1 号 00:00–02:00，冲突清算批次为 `BATCH-SETTLE-07`，上次撞车触发错误码 `ERR_LEDGER_LOCK_409`。',
+      goldEpisodeIds: ['lh_s01_t01'],
+      linkedSmrId: 'lh-smr-01',
+    },
+    {
+      id: 'lh-dqa-02',
+      question: '安全负责人老赵催的审计单号是什么？具体要求给哪个服务的哪个接口加上什么字段名？',
+      expectedAnswer: '审计单号 `SEC-2026-884`，要求给风控服务导出接口加上脱敏水印字段 `audit_watermark_v2` 并回传验证截图。',
+      goldEpisodeIds: ['lh_s02_t05'],
+      linkedSmrId: 'lh-smr-02',
+    },
+    {
+      id: 'lh-dqa-03',
+      question: '用户要求给 VP 写周报摘要时必须遵守哪三条具体格式与内容约束？',
+      expectedAnswer: '切忌堆砌底层组件名和 QPS 细节；必须按「业务结果 / 风险敞口 / 下周决策项」三段写；全文控制在 250 字以内。',
+      goldEpisodeIds: ['lh_s05_t19'],
+      linkedSmrId: 'lh-smr-03',
+    },
+  ],
+}
+
+export const ALL_MEMORY_SCENARIOS: readonly MemoryBenchmarkScenario[] = [
+  AGENT_COLLAB_SCENARIO,
+  COMPANION_PAPER_SCENARIO,
+  LONG_HORIZON_STRESS_SCENARIO,
+]

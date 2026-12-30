@@ -19,6 +19,11 @@ import {
 } from '../kernel/index.js'
 import type { ContextStrategy } from '../plugins/context-managed/index.js'
 import {
+  formatMemoryModeLabel,
+  normalizeMemoryMode,
+  type MemoryMode,
+} from '../plugins/memory-mindmem/index.js'
+import {
   formatPermissionModeLabel,
   normalizePermissionMode,
   type ApprovalRequest,
@@ -54,6 +59,7 @@ export interface CliDeps {
     mode?: HarnessMode,
     permissionMode?: PermissionMode,
     contextStrategy?: ContextStrategy,
+    memoryMode?: MemoryMode,
   ) => Promise<HarnessRuntime>
   startWorkbench?: (options: WorkbenchServerOptions) => Promise<WorkbenchServer>
   openBrowser?: (url: string) => Promise<boolean>
@@ -121,11 +127,13 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
       _mode: HarnessMode = 'coding',
       permissionMode: PermissionMode = 'ask',
       contextStrategy: ContextStrategy = 'managed',
+      memoryMode?: MemoryMode,
     ) => {
       const runsInfo = await resolveProjectRunsDirectory(workspaceRoot)
       return createUnifiedRuntime({
         permissionMode,
         contextStrategy,
+        ...(memoryMode ? { memoryMode } : {}),
         workspaceRoot,
         runsDirectory: runsInfo.runsDirectory,
         fallbackConfigRoots: [bootstrapWorkspaceRoot],
@@ -185,6 +193,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
         mode: parsed.harnessMode,
         permissionMode: parsed.permissionMode,
         ...(parsed.contextStrategy ? { contextStrategy: parsed.contextStrategy } : {}),
+        ...(parsed.memoryMode ? { memoryMode: parsed.memoryMode } : {}),
         workspaceRoot,
         ...(parsed.port !== undefined ? { port: parsed.port } : {}),
       })
@@ -201,6 +210,8 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     writeOut(`  工作目录:  ${state.workspaceRoot}`)
     writeOut(`  权限模式:  ${formatPermissionModeLabel(effectivePermission)}${state.toolNames.length ? `（当前可见工具: ${state.toolNames.join(', ')}）` : ''}`)
     writeOut(`  上下文策:  ${state.contextStrategy ?? parsed.contextStrategy ?? 'managed'}（L1 微压缩 + L2 摘要 + 优雅收尾）`)
+    const effectiveMemoryMode = state.memoryMode ?? parsed.memoryMode ?? 'auto'
+    writeOut(`  长期记忆:  ${formatMemoryModeLabel(effectiveMemoryMode)}（按项目隔离于 runs/memory/）`)
     if (state.skills && state.skills.length > 0) {
       const preview = state.skills.slice(0, 8).map(s => s.name).join(', ')
       writeOut(`  已载技能:  ${state.skills.length} 个（${preview}${state.skills.length > 8 ? ` 等` : ''}）`)
@@ -250,6 +261,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
       parsed.harnessMode,
       parsed.permissionMode,
       parsed.contextStrategy,
+      parsed.memoryMode,
     )
   } catch (error) {
     writeErr(error instanceof Error ? error.message : '运行时初始化失败。')
@@ -466,7 +478,11 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     }
   }
 
-  writeOut(`Harnevo 终端交互模式已启动（项目：${workspaceRoot} · 当前权限：${currentPermLabel}）。输入问题运行，/project 切换项目，/skills 查看技能，/usage 查看 Token 与缓存统计，/permission 切换权限，/sessions 续聊，/help 查看命令，/exit 或 Ctrl+C 退出。`)
+  const currentMemoryLabel = isUnifiedRuntime(runtime)
+    ? formatMemoryModeLabel(runtime.memoryMode)
+    : formatMemoryModeLabel(parsed.memoryMode ?? 'auto')
+
+  writeOut(`Harnevo 终端交互模式已启动（项目：${workspaceRoot} · 权限：${currentPermLabel} · 记忆：${currentMemoryLabel}）。输入问题运行，/memory 管理长期记忆，/project 切换项目，/skills 查看技能，/usage 查看用量，/permission 切换权限，/sessions 续聊，/help 查看命令，/exit 或 Ctrl+C 退出。`)
 
   const showPrompt = () => {
     if (isTty && !closed && !exitRequested && !interrupted) {
@@ -497,8 +513,101 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
     }
     if (trimmed === '/help') {
       writeOut(
-        '可用交互命令：/help（帮助）、/project [目录路径]（查看或切换项目目录）、/skills（列出已加载技能）、/usage（查看当前会话 Token 与缓存统计）、/permission [ask|auto-edit|full-auto]（切换权限）、/grants [clear]（会话授权）、/sessions（列出历史会话）、/resume <id|latest>（恢复续聊）、/new（新建会话）、/exit 或 /quit（退出）。',
+        '可用交互命令：/help（帮助）、/memory [mode <off|fast|auto|mind>|consolidate|delete <id>|clear]（长期记忆管理）、/project [目录路径]（查看或切换项目目录）、/skills（列出已加载技能）、/usage（查看当前会话 Token 与缓存统计）、/permission [ask|auto-edit|full-auto]（切换权限）、/grants [clear]（会话授权）、/sessions（列出历史会话）、/resume <id|latest>（恢复续聊）、/new（新建会话）、/exit 或 /quit（退出）。',
       )
+      showPrompt()
+      return
+    }
+    if (trimmed === '/memory' || trimmed.startsWith('/memory ')) {
+      if (!isUnifiedRuntime(runtime)) {
+        writeOut('当前运行时未启用长期记忆模块。')
+        showPrompt()
+        return
+      }
+      const subArgs = trimmed.slice('/memory'.length).trim()
+      if (!subArgs || subArgs === 'status') {
+        const snap = runtime.getMemorySnapshot()
+        const lastRecall = runtime.getLastMemoryRecall()
+        writeOut(
+          `长期记忆状态：模式=${formatMemoryModeLabel(snap.mode)} | 活跃状态槽=${snap.activeSlotCount}/${snap.totalSlotCount} | 情节记录=${snap.episodeCount}（待巩固 ${snap.pendingEpisodeCount} 条）`,
+        )
+        if (lastRecall) {
+          const route = typeof lastRecall.debugMetadata?.route === 'string' ? lastRecall.debugMetadata.route : lastRecall.strategy
+          const prov = Array.isArray(lastRecall.debugMetadata?.provenanceAddedIds)
+            ? (lastRecall.debugMetadata!.provenanceAddedIds as string[])
+            : []
+          writeOut(
+            `最近召回：route=${route} slots=${lastRecall.selectedSlotIds?.length ?? 0} episodes=${lastRecall.recalledEpisodes.length}${prov.length ? ` provenance=+${prov.length}` : ''} latency=${lastRecall.latencyMs}ms`,
+          )
+        }
+        if (snap.entries.length === 0) {
+          writeOut('（当前尚无已巩固的状态槽；每轮对话完成后会自动后台提取，也可输入 /memory consolidate 手动重试）')
+        } else {
+          writeOut('已存储状态槽（可用 /memory delete <id> 删除单条）：')
+          for (const e of snap.entries.slice(0, 20)) {
+            writeOut(
+              `  - [${e.id}] ${e.dimension} (${e.status}/${e.epistemic}${e.scope ? ` · 情境:${e.scope}` : ''}): ${e.content}`,
+            )
+          }
+          if (snap.entries.length > 20) {
+            writeOut(`  … 共 ${snap.entries.length} 条，仅展示前 20 条`)
+          }
+        }
+        showPrompt()
+        return
+      }
+
+      if (subArgs.startsWith('mode ')) {
+        const rawMode = subArgs.slice('mode '.length).trim()
+        const nextMode = normalizeMemoryMode(rawMode)
+        if (!nextMode) {
+          writeOut('无效记忆模式，仅支持 off、fast、auto、mind。')
+        } else {
+          runtime.setMemoryMode(nextMode)
+          writeOut(`已切换长期记忆模式为：${formatMemoryModeLabel(runtime.memoryMode)}`)
+        }
+        showPrompt()
+        return
+      }
+
+      if (subArgs === 'consolidate') {
+        writeOut('正在整理并巩固当前项目的未处理对话情节…')
+        try {
+          const res = await runtime.consolidateMemory(activeController.signal)
+          if (res.processedTurns === 0) {
+            writeOut('暂无新增待巩固的对话记录。')
+          } else {
+            writeOut(
+              `记忆巩固完成：处理 ${res.processedTurns} 条情节，耗时 ${res.latencyMs}ms${res.summary ? `（${res.summary}）` : ''}。`,
+            )
+          }
+        } catch (error) {
+          writeOut(`记忆巩固失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+        showPrompt()
+        return
+      }
+
+      if (subArgs.startsWith('delete ')) {
+        const slotId = subArgs.slice('delete '.length).trim()
+        if (!slotId) {
+          writeOut('请指定要删除的状态槽 ID，例如 /memory delete s1。')
+        } else {
+          const deleted = await runtime.deleteMemorySlot(slotId)
+          writeOut(deleted ? `已删除记忆状态槽 [${slotId}]。` : `未找到记忆状态槽 "${slotId}"。`)
+        }
+        showPrompt()
+        return
+      }
+
+      if (subArgs === 'clear') {
+        await runtime.clearMemory()
+        writeOut('已清空当前项目的全部记忆状态槽与原始情节库。')
+        showPrompt()
+        return
+      }
+
+      writeOut('用法：/memory [status | mode <off|fast|auto|mind> | consolidate | delete <id> | clear]')
       showPrompt()
       return
     }
@@ -527,6 +636,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
         showPrompt()
         return
       }
+      const previousMemoryMode = isUnifiedRuntime(runtime) ? runtime.memoryMode : parsed.memoryMode
       await runtime.dispose()
       workspaceRoot = reg.project.path
       try {
@@ -535,6 +645,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
           'coding',
           'ask',
           parsed.contextStrategy,
+          previousMemoryMode,
         )
         bindReplApprovalHandler(runtime)
         if (isUnifiedRuntime(runtime)) {
@@ -689,6 +800,7 @@ export async function runCli(rawArgs: readonly string[], deps: CliDeps = {}): Pr
 
       result = await runtime.runWithHistory(trimmed, {
         initialMessages: currentSession.contextMessages,
+        sessionId: currentSession.id,
         signal: activeController.signal,
       })
       const finishedAt = new Date().toISOString()
