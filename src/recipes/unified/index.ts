@@ -126,6 +126,8 @@ export interface UnifiedMemoryOptions {
   readonly maxFastSlots?: number
   /** 单轮注入主生成器的最大原始情节证据条数，默认 6。 */
   readonly maxEvidenceRecords?: number
+  /** 可选显式记忆存储目录（默认 `<runsDirectory>/memory`；供隔离评测 Trial 独占记忆目录不串味）。 */
+  readonly directory?: string
   /** 在线召回完成后的白盒观测回调。 */
   readonly onRecall?: (result: MemoryRecallResult) => void
   /** 后台或手动巩固完成后的白盒观测回调。 */
@@ -461,7 +463,7 @@ export async function createUnifiedRuntime(options: UnifiedRecipeOptions = {}): 
   const initialMemoryMode: MemoryMode =
     options.memory?.mode ?? options.memoryMode ?? (options.model ? 'off' : 'auto')
   const autoConsolidateEveryTurns = options.memory?.autoConsolidateEveryTurns ?? 1
-  const memoryDirectory = join(runsDirectory, 'memory')
+  const memoryDirectory = resolve(options.memory?.directory ?? join(runsDirectory, 'memory'))
   const memoryProvider = new MindMemMemoryProvider({
     model: ports.model,
     initialMode: initialMemoryMode,

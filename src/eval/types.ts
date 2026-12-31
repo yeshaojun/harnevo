@@ -15,6 +15,8 @@ import type {
   StopReason,
   ThinkingMode,
 } from '../kernel/index.js'
+import type { EpisodicTurn } from '../plugins/memory-core/index.js'
+import type { MemoryMode, MindMemoryState } from '../plugins/memory-mindmem/index.js'
 import type { PermissionMode } from '../plugins/permission/index.js'
 import type { HarnessMode, UnifiedRecipeOptions, UnifiedRuntime } from '../recipes/unified/index.js'
 
@@ -116,6 +118,12 @@ export interface EvalReferenceOutcome {
   readonly records?: readonly LoopTraceRecord[]
 }
 
+/** 单道评测任务可预置的隔离项目记忆夹具（Trial 独占临时目录写入，互不污染）。 */
+export interface EvalMemorySeed {
+  readonly episodes: readonly EpisodicTurn[]
+  readonly state: MindMemoryState
+}
+
 /** 单道评测任务声明（支持版本号、套件分层与标签演进）。 */
 export interface EvalTask {
   /** 稳定任务标识（仅限小写字母、数字、连字符与下划线，2–64 字符）。 */
@@ -134,7 +142,11 @@ export interface EvalTask {
   readonly permissionMode?: PermissionMode
   /** 可选模拟审批策略（用于 ask / auto-edit 场景的确定性评测）；省略时走无交互 Fail-Closed。 */
   readonly approvalPolicy?: EvalApprovalPolicy
-  /** 领域与特性标签（例如 context、coding、safety、smoke），支持按标签过滤执行。 */
+  /** 可选任务默认记忆运行档位（例如 memory 专项题默认 auto；命令行显式传 --memory 时可覆盖做 A/B 对比）。 */
+  readonly memoryMode?: MemoryMode
+  /** 可选预置隔离项目记忆夹具（包含脱敏情节库与已巩固状态槽，用于验证快路径/Mind 溯源/时效与防过拟合）。 */
+  readonly memorySeed?: EvalMemorySeed
+  /** 领域与特性标签（例如 context、coding、safety、memory、smoke），支持按标签过滤执行。 */
   readonly tags: readonly string[]
   /** 靶机目录相对名称（位于 fixturesRoot 下）；每个 Trial 深拷贝至独立临时目录并剔除 .git。 */
   readonly fixture: string

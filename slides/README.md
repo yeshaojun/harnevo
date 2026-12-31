@@ -5,7 +5,7 @@
 ## 一、当前演讲稿
 
 - [harness-engineering.html](harness-engineering.html)：《Harness 驾驭工程：从零构建动态 Agent 运行时》（14 页，覆盖 [00-harness-foundations.md](../docs/notes/00-harness-foundations.md) 全部 12 大主题 + Harnevo 路线与防失控原则）。
-- [harness-whiteboard-deck.html](harness-whiteboard-deck.html)：《如何从 0 搭建一个 Harness 架构？》（19 页手绘白板版，面向部门研发与产品分享；按「问题驱动 → 真实踩坑 → 前沿论文」主线，从 P05 起随垂直 Loop 动态演进并逐块贴上 7 块便利贴积木，含 P05 实时问答动画、P07/P08 互动翻牌提问、P10 水位线模拟器，以及 P15–P18“自动化闭卷考试 4 件套”+ 3 大场景评测案例与 Harnevo 评测中心实践）。
+- [harness-whiteboard-deck.html](harness-whiteboard-deck.html)：《如何从 0 搭建一个 Harness 架构？》（22 页手绘白板版，面向部门研发与产品分享；按「问题驱动 → 真实踩坑 → 前沿论文」主线，从 P05 起随垂直 Loop 动态演进、逐块贴上 7 块便利贴积木，并在左侧底部以方案 A 手绘放大镜卡实时展开各模块内部结构；含 P05 实时问答动画、P07/P08 互动翻牌提问、P10 水位线模拟器、P15–P18 RSI 评测流水线与 3 大场景案例、P20–P21 Harnevo 介绍与动手倡议，以及 P22 可点击核心论文参考资料墙）。
 
 ## 二、演示快捷键与交互功能
 

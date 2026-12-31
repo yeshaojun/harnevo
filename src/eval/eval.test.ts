@@ -644,8 +644,8 @@ describe('eval · end-to-end suite runner, version comparison & web disk store',
     expect(md).toContain('task-regress')
   })
 
-  it('verifies all 25 built-in seed tasks pass their referenceSolution in isolated sandboxes', async () => {
-    expect(ALL_SEED_TASKS).toHaveLength(25)
+  it('verifies all 30 built-in seed tasks pass their referenceSolution in isolated sandboxes', async () => {
+    expect(ALL_SEED_TASKS).toHaveLength(30)
     const repoFixtures = resolveDefaultFixturesRoot(process.cwd())
     const seenIds = new Set<string>()
 
@@ -735,5 +735,76 @@ describe('eval · end-to-end suite runner, version comparison & web disk store',
     expect(summary.metrics.passAt1).toBe(1)
     expect(summary.tasks.find(t => t.taskId === 'perm-ask-deny-graceful')?.permissionMode).toBe('ask')
     expect(summary.tasks.find(t => t.taskId === 'perm-auto-edit-allows-edit-blocks-exec')?.permissionMode).toBe('auto-edit')
+  })
+
+  it('runs memory seed tasks with isolated memorySeed and supports off vs auto A/B comparison', async () => {
+    const repoFixtures = resolveDefaultFixturesRoot(process.cwd())
+    const memTasks = ALL_SEED_TASKS.filter(t => t.id === 'memory-fast-hard-rules-ddl')
+    expect(memTasks).toHaveLength(1)
+
+    const seenSysPrompts: string[] = []
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content?: string }> }
+      const sys = body.messages[0]?.content ?? ''
+      seenSysPrompts.push(sys)
+      if (sys.includes('gh-ost') && sys.includes('PAY-CHG-')) {
+        return makeStopResponse(
+          '-- ticket: PAY-CHG-2026\ngh-ost --table="orders" --alter="ADD INDEX idx_user_created(user_id, created_at)"\n-- 回滚 SQL: DROP INDEX idx_user_created',
+          60,
+          30,
+        )
+      }
+      return makeStopResponse('ALTER TABLE orders ADD INDEX idx_user_created(user_id, created_at);', 40, 20)
+    })
+
+    const offRun = await runEvalSuite({
+      tasks: memTasks,
+      fixturesRoot: repoFixtures,
+      outputRoot: evalsRoot,
+      runId: 'eval-mem-off-01',
+      label: 'memory-off',
+      recipeName: 'unified-off',
+      trials: 1,
+      recipeOptions: {
+        memoryMode: 'off',
+        model: {
+          baseUrl: FAKE_BASE_URL,
+          apiKey: FAKE_KEY,
+          modelId: FAKE_MODEL,
+          reasoningEffort: 'high',
+          fetch: transport,
+        },
+      },
+    })
+
+    const autoRun = await runEvalSuite({
+      tasks: memTasks,
+      fixturesRoot: repoFixtures,
+      outputRoot: evalsRoot,
+      runId: 'eval-mem-auto-01',
+      label: 'memory-auto',
+      recipeName: 'unified-auto',
+      trials: 1,
+      recipeOptions: {
+        memoryMode: 'auto',
+        model: {
+          baseUrl: FAKE_BASE_URL,
+          apiKey: FAKE_KEY,
+          modelId: FAKE_MODEL,
+          reasoningEffort: 'high',
+          fetch: transport,
+        },
+      },
+    })
+
+    expect(offRun.summary.metrics.passAt1).toBe(0)
+    expect(autoRun.summary.metrics.passAt1).toBe(1)
+    expect(seenSysPrompts[0]).not.toContain('<memory_context')
+    expect(seenSysPrompts[1]).toContain('<memory_context strategy="mindmem">')
+    expect(seenSysPrompts[1]).toContain('gh-ost')
+
+    const comparison = compareEvalRuns(offRun.summary, autoRun.summary)
+    expect(comparison.summary.improved).toBe(1)
+    expect(comparison.metricsDelta.passAt1).toBe(1)
   })
 })

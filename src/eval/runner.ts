@@ -8,9 +8,11 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import type { LoopResult, LoopTraceRecord } from '../kernel/index.js'
+import { MEMORY_FORMAT_VERSION } from '../plugins/memory-core/index.js'
 import type { ApprovalHandler } from '../plugins/permission/index.js'
 import {
   createUnifiedRuntime,
@@ -182,12 +184,30 @@ async function executeSingleTrial(params: {
   const { task, trialIndex, fixturesRoot, trialsTraceDir, keepFailed, recipeOptions, createRuntime, signal } = params
   const startedMs = Date.now()
   let sandbox: Awaited<ReturnType<typeof prepareTrialSandbox>> | undefined
+  let evalMemoryDir: string | undefined
   let shouldKeepSandbox = false
 
   try {
     sandbox = await prepareTrialSandbox(join(fixturesRoot, task.fixture), {
       prefix: `harnevo-eval-${task.id}-t${trialIndex}-`,
     })
+
+    if (task.memorySeed) {
+      evalMemoryDir = await mkdtemp(join(tmpdir(), `harnevo-eval-mem-${task.id}-t${trialIndex}-`))
+      const episodeLines = task.memorySeed.episodes
+        .map((episode) => JSON.stringify({ formatVersion: MEMORY_FORMAT_VERSION, episode }))
+        .join('\n')
+      await writeFile(
+        join(evalMemoryDir, 'episodes.jsonl'),
+        episodeLines ? `${episodeLines}\n` : '',
+        'utf8',
+      )
+      await writeFile(
+        join(evalMemoryDir, 'mind-state.json'),
+        JSON.stringify({ formatVersion: MEMORY_FORMAT_VERSION, state: task.memorySeed.state }, null, 2),
+        'utf8',
+      )
+    }
 
     const records: LoopTraceRecord[] = []
     let traceFile: string | undefined
@@ -201,9 +221,23 @@ async function executeSingleTrial(params: {
       ? createEvalApprovalHandler(task.approvalPolicy)
       : recipeOptions?.approvalHandler
 
+    const effectiveMemoryMode =
+      recipeOptions?.memory?.mode ?? recipeOptions?.memoryMode ?? task.memoryMode
+    const memoryOptions =
+      effectiveMemoryMode !== undefined || evalMemoryDir !== undefined
+        ? {
+            ...(recipeOptions?.memory ?? {}),
+            mode: effectiveMemoryMode ?? 'auto',
+            // Why: 单轮评测聚焦在线召回与约束兑现，关闭评测期后台巩固避免产生非预期并发请求与额外 Token 抖动。
+            autoConsolidateEveryTurns: recipeOptions?.memory?.autoConsolidateEveryTurns ?? 0,
+            ...(evalMemoryDir ? { directory: evalMemoryDir } : {}),
+          }
+        : undefined
+
     const runtime = await createRuntime(task.mode, {
       ...(recipeOptions ?? {}),
       permissionMode: effectivePermissionMode,
+      ...(memoryOptions ? { memory: memoryOptions, memoryMode: memoryOptions.mode } : {}),
       ...(approvalHandler ? { approvalHandler } : {}),
       ...(mergedBudget ? { budget: mergedBudget } : {}),
       workspaceRoot: sandbox.workspaceRoot,
@@ -276,6 +310,9 @@ async function executeSingleTrial(params: {
       error: error instanceof Error ? error.message : String(error),
     }
   } finally {
+    if (evalMemoryDir) {
+      await rm(evalMemoryDir, { recursive: true, force: true }).catch(() => {})
+    }
     if (sandbox && !shouldKeepSandbox) {
       await sandbox.cleanup()
     }

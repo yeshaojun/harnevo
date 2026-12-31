@@ -9,6 +9,7 @@
 import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import type { ContextStrategy } from '../plugins/context-managed/index.js'
+import { normalizeMemoryMode, type MemoryMode } from '../plugins/memory-mindmem/index.js'
 import { loadReadonlyConfig } from '../recipes/read-only/index.js'
 import {
   ALL_SEED_TASKS,
@@ -35,6 +36,7 @@ interface CliArgs {
   readonly label?: string
   readonly recipeName: string
   readonly contextStrategy?: ContextStrategy
+  readonly memoryMode?: MemoryMode
   readonly trials: number
   readonly compare?: string
   readonly workspaceRoot: string
@@ -59,6 +61,7 @@ function printHelp(): void {
   --label <name>                    本次运行的人类可读版本/实验标签（在 Web 评测中心醒目展示）
   --recipe <name>                   记录在元信息中的 Recipe 名称（默认 default）
   --context <managed|basic>         指定被测上下文策略（默认 managed；设为 basic 可做 A/B 对照）
+  --memory <off|fast|auto|mind>     指定被测长期记忆模式（覆盖任务默认档位，便于 off/fast/auto/mind A/B 对照）
   --trials <n>                      每题运行次数 k（默认 1）
   --compare <runId>                 与 runs/evals/<runId> 做跨版本对比
   --keep-failed                     保留失败 Trial 的隔离沙盒目录以便排障
@@ -79,6 +82,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   let label: string | undefined
   let recipeName = 'default'
   let contextStrategy: ContextStrategy | undefined
+  let memoryMode: MemoryMode | undefined
   let trials = 1
   let compare: string | undefined
   let workspaceRoot = process.cwd()
@@ -124,6 +128,14 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
         throw new Error(`非法 --context 值 "${val}"，仅支持 managed 或 basic`)
       }
       contextStrategy = val
+    } else if (arg === '--memory') {
+      const val = takeValue(arg, i)
+      i += 1
+      const parsed = normalizeMemoryMode(val)
+      if (!parsed) {
+        throw new Error(`非法 --memory 值 "${val}"，仅支持 off、fast、auto 或 mind`)
+      }
+      memoryMode = parsed
     } else if (arg === '--trials') {
       const raw = takeValue(arg, i)
       i += 1
@@ -158,6 +170,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     ...(label ? { label } : {}),
     recipeName,
     ...(contextStrategy ? { contextStrategy } : {}),
+    ...(memoryMode ? { memoryMode } : {}),
     trials,
     ...(compare ? { compare } : {}),
     workspaceRoot: resolve(workspaceRoot),
@@ -286,6 +299,7 @@ async function main(): Promise<void> {
       recipeOptions: {
         model: workspaceConfig.model,
         ...(args.contextStrategy ? { contextStrategy: args.contextStrategy } : {}),
+        ...(args.memoryMode ? { memoryMode: args.memoryMode } : {}),
         ...(workspaceConfig.thinking ? { thinking: workspaceConfig.thinking } : {}),
       },
       signal: controller.signal,
